@@ -61,6 +61,7 @@ struct ClassBytes {
 
 pub(crate) struct ReadCache {
     inner: Mutex<ReadCacheInner>,
+    prefix_history: Mutex<PrefixHistory>,
     capacity_bytes: u64,
     /// Reclaimable share of capacity that decode backups keep ready.
     backup_reclaimable_percent: u64,
@@ -83,6 +84,57 @@ struct ReadCacheInner {
     /// fragmentation starts eviction well below full occupancy, so this, not
     /// resident bytes alone, marks a cache that is effectively full.
     pressured: bool,
+}
+
+/// Per-P history of completed request paths. It has its own lock so walking a
+/// long prefix never holds up allocation or read leases.
+struct PrefixHistory {
+    pages: LruCache<BlockKey, PageHistory>,
+}
+
+struct PageHistory {
+    first_child: Option<Vec<u8>>,
+    fork: bool,
+}
+
+impl Default for PrefixHistory {
+    fn default() -> Self {
+        Self {
+            pages: LruCache::new(65_536),
+        }
+    }
+}
+
+impl PrefixHistory {
+    /// Return offsets on this path where this P has observed distinct children.
+    fn observe(&mut self, full: &PrefixBlockGroup) -> HashSet<usize> {
+        let mut forks = HashSet::new();
+        for (index, key) in full.keys.iter().enumerate() {
+            let depth = index + 1;
+            let next = full.keys.get(depth);
+            let Some(page) = self.pages.get_mut(key) else {
+                self.pages.insert(
+                    key.clone(),
+                    PageHistory {
+                        first_child: next.map(|child| child.hash.clone()),
+                        fork: false,
+                    },
+                );
+                continue;
+            };
+            if let Some(next) = next {
+                if let Some(child) = &page.first_child {
+                    page.fork |= child != &next.hash;
+                } else {
+                    page.first_child = Some(next.hash.clone());
+                }
+            }
+            if page.fork {
+                forks.insert(depth * full.block_tokens);
+            }
+        }
+        forks
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -125,6 +177,7 @@ impl ReadCache {
                 class_bytes: ClassBytes::default(),
                 pressured: false,
             }),
+            prefix_history: Mutex::new(PrefixHistory::default()),
             capacity_bytes: capacity_bytes as u64,
             backup_reclaimable_percent: DEFAULT_BACKUP_RECLAIMABLE_PERCENT,
         }
@@ -315,18 +368,30 @@ impl ReadCache {
             min_token_span(groups).map_or(0, |m| full_bound.map_or(m, |f| m.min(f)))
         };
 
+        let forks = match full_groups {
+            [full]
+                if keep_step_tokens > 0
+                    && !checkpoint_groups.is_empty()
+                    && window_groups.is_empty() =>
+            {
+                self.prefix_history.lock().observe(full)
+            }
+            _ => HashSet::new(),
+        };
         let mut keep_anchors_asc = Vec::new();
         let mut drop_ckpt_asc = Vec::new();
         if !checkpoint_groups.is_empty() {
             let bound = bound_with_full(checkpoint_groups);
-            self.select_checkpoint_anchors(
-                checkpoint_groups,
-                step,
-                bound,
-                keep_step_tokens,
-                &mut keep_anchors_asc,
-                &mut drop_ckpt_asc,
-            );
+            if step != 0 {
+                self.select_checkpoint_anchors(
+                    checkpoint_groups,
+                    (step..=bound).step_by(step),
+                    keep_step_tokens,
+                    &forks,
+                    &mut keep_anchors_asc,
+                    &mut drop_ckpt_asc,
+                );
+            }
         } else if !window_groups.is_empty() && keep_step_tokens > 0 {
             let bound = bound_with_full(window_groups);
             self.select_window_anchors(
@@ -355,6 +420,7 @@ impl ReadCache {
             checkpoint_groups,
             window_groups,
             &keep_anchors_asc,
+            &forks,
         );
         for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
             let mut inner = self.inner.lock();
@@ -395,16 +461,13 @@ impl ReadCache {
     fn select_checkpoint_anchors(
         &self,
         checkpoint_groups: &[PrefixBlockGroup],
-        step: usize,
-        bound: usize,
+        positions: impl Iterator<Item = usize>,
         keep_step_tokens: usize,
+        forks: &HashSet<usize>,
         keep_anchors_asc: &mut Vec<usize>,
         drop_ckpt_asc: &mut Vec<usize>,
     ) {
-        if step == 0 || bound < step {
-            return;
-        }
-        let candidates: Vec<usize> = (step..=bound).step_by(step).collect();
+        let candidates: Vec<usize> = positions.collect();
         let mut res_asc = Vec::new();
         for chunk in candidates.chunks(REFRESH_LOCK_CHUNK_SIZE) {
             let inner = self.inner.lock();
@@ -424,7 +487,7 @@ impl ReadCache {
         if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
             let mut seen_bins = HashSet::new();
             for &t in earlier {
-                if seen_bins.insert((t - 1) / bin_step) {
+                if seen_bins.insert((t - 1) / bin_step) || forks.contains(&t) {
                     keep_anchors_asc.push(t);
                 } else {
                     drop_ckpt_asc.push(t);
@@ -496,6 +559,8 @@ impl ReadCache {
 
     pub(super) fn remove_all(&self) -> Vec<(BlockKey, Arc<SealedBlock>)> {
         let removed = {
+            let mut history = self.prefix_history.lock();
+            *history = PrefixHistory::default();
             let mut inner = self.inner.lock();
             let reclaimable_blocks = inner.reclaimable.len() as i64;
             let retained_blocks = inner.retained.len() as i64;
@@ -598,8 +663,8 @@ impl ReadCache {
     ///
     /// The caller supplies complete keys so serving-side paths can classify
     /// the exact blocks they exposed without reconstructing namespace/hash
-    /// pairs. Missing blocks and blocks already in the reclaimable class are
-    /// ignored. Returns the number of blocks moved.
+    /// pairs. An already-reclaimable object keeps its LRU position. A peer
+    /// demotion supersedes reversible prefix demotion. Returns the number moved.
     pub(crate) fn mark_reclaimable_keys(&self, keys: &[BlockKey], reason: DemotionReason) -> usize {
         if keys.is_empty() {
             return 0;
@@ -848,6 +913,15 @@ fn mark_reclaimable_with_generation(
     if !inner.cache.contains_key(key) {
         return None;
     }
+    if let Some(metadata) = inner.reclaimable.peek_mut(key) {
+        if metadata.demotion_reason == Some(DemotionReason::PrefixEviction)
+            && reason != DemotionReason::PrefixEviction
+            && expected_generation.is_none_or(|generation| metadata.generation == generation)
+        {
+            metadata.demotion_reason = Some(reason);
+        }
+        return None;
+    }
     if let Some(expected_generation) = expected_generation {
         match inner.retained.peek(key) {
             Some(metadata) if metadata.generation == expected_generation => {}
@@ -939,12 +1013,13 @@ fn min_token_span(groups: &[PrefixBlockGroup]) -> Option<usize> {
 
 /// Build the interleaved right-to-left refresh sequence.
 /// Each entry is `(key, promote_if_prefix_evicted)`, where promotion is enabled
-/// only for this request's rightmost tip anchor (checkpoint and/or SWA window).
+/// for the tip anchor and checkpoint groups at a known fork.
 fn build_refresh_order<'a>(
     full_groups: &'a [PrefixBlockGroup],
     checkpoint_groups: &'a [PrefixBlockGroup],
     window_groups: &'a [PrefixBlockGroup],
     keep_anchors_asc: &[usize],
+    forks: &HashSet<usize>,
 ) -> Vec<(&'a BlockKey, bool)> {
     let est: usize = full_groups.iter().map(|g| g.keys.len()).sum::<usize>()
         + keep_anchors_asc.len() * checkpoint_groups.len()
@@ -990,7 +1065,10 @@ fn build_refresh_order<'a>(
             0
         };
         for cg in checkpoint_groups {
-            order.push((&cg.keys[cur_t / cg.block_tokens - 1], is_tip));
+            order.push((
+                &cg.keys[cur_t / cg.block_tokens - 1],
+                is_tip || forks.contains(&cur_t),
+            ));
         }
         for wg in window_groups {
             let (lo, hi) = window_block_range(wg, cur_t);
@@ -1695,6 +1773,39 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_history_remembers_forks_and_resets_on_cleanup() {
+        let cache = make_cache();
+        let path = |namespace: &str, ids: &[u8]| PrefixBlockGroup {
+            keys: ids
+                .iter()
+                .map(|&id| BlockKey::new(namespace.into(), vec![id]))
+                .collect(),
+            block_tokens: 1,
+            window_tokens: 0,
+        };
+        let observe = |ids: &[u8]| {
+            let full = path("mla", ids);
+            let ck = path("state", ids);
+            cache.batch_insert(ck.keys.iter().cloned().map(|k| (k, make_block())).collect());
+            cache.refresh_prefix(&[full], &[ck], &[], 4);
+        };
+        observe(&[1, 2, 3]);
+        let fork = BlockKey::new("state".into(), vec![2]);
+        assert_class(&cache, &fork, ResidentClass::Reclaimable);
+        observe(&[1, 2, 4, 5]);
+        assert_class(&cache, &fork, ResidentClass::Retained);
+        // A new interior checkpoint next to the fork still follows the fixed grid.
+        assert_class(
+            &cache,
+            &BlockKey::new("state".into(), vec![4]),
+            ResidentClass::Reclaimable,
+        );
+        cache.remove_all();
+        observe(&[1, 2, 4]);
+        assert_class(&cache, &fork, ResidentClass::Reclaimable);
+    }
+
+    #[test]
     fn refresh_prefix_pure_full_reverses_order_in_class() {
         let cache = make_cache();
         let full: Vec<BlockKey> = (0..4u8)
@@ -2060,5 +2171,18 @@ mod tests {
         };
         assert_eq!(cache.refresh_prefix(&[fg_r1b], &[cg_r1b], &[], 768), 0);
         assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+
+        // A peer can fetch c2 after it was already soft-demoted by R2.
+        assert_eq!(
+            cache.mark_reclaimable_keys(&ckpt[2..3], DemotionReason::TransferRelease),
+            0
+        );
+        let sibling = |keys: &[BlockKey]| PrefixBlockGroup {
+            keys: keys[..3].to_vec(),
+            block_tokens: 128,
+            window_tokens: 0,
+        };
+        cache.refresh_prefix(&[sibling(&full)], &[sibling(&ckpt)], &[], 768);
+        assert_class(&cache, &ckpt[2], ResidentClass::Reclaimable);
     }
 }
