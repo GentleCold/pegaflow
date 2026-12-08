@@ -126,20 +126,23 @@ def audit(root, folder, trace, cap, policy, arm):
     }
 
 
-def collect(root, partial, repeat):
+def collect(root, partial, repeat, factorial=False):
     sys.path.insert(0, str(root / "research"))
     study = root / "policy-study/byte-demand/runs"
+    pairs = [("base", "old"), ("base", "both"), ("single", "both")]
+    if factorial:
+        arms = ARMS if repeat == 1 else ("old", "both")
+        pairs = [(policy, arm) for policy in POLICIES for arm in arms]
     result = {}
     for trace in ("kimi", "agentx"):
         for cap in (125, 250):
-            for policy, name in POLICIES.items():
-                for arm in ARMS if repeat == 1 else ("old", "both"):
-                    folder = study / f"{trace}-{policy}-{arm}-{repeat}" / f"{name}-{cap}GB"
-                    if partial and not (folder / "exit").is_file():
-                        continue
-                    measurement = audit(root, folder, trace, cap, policy, arm)
-                    key = f"{trace}-{cap}-{policy}-{arm}"
-                    result[key] = measurement
+            for policy, arm in pairs:
+                name = POLICIES[policy]
+                folder = study / f"{trace}-{policy}-{arm}-{repeat}" / f"{name}-{cap}GB"
+                if partial and not (folder / "exit").is_file():
+                    continue
+                key = f"{trace}-{cap}-{policy}-{arm}"
+                result[key] = audit(root, folder, trace, cap, policy, arm)
     for trace in ("kimi", "agentx"):
         assert (
             len(
@@ -159,5 +162,14 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--partial", action="store_true")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--factorial",
+        action="store_true",
+        help="include the historical treatment matrix and split policy",
+    )
     args = parser.parse_args()
-    print(json.dumps(collect(args.root.resolve(), args.partial, args.repeat), indent=2))
+    print(
+        json.dumps(
+            collect(args.root.resolve(), args.partial, args.repeat, args.factorial), indent=2
+        )
+    )
