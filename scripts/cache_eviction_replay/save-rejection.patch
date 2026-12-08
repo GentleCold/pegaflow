@@ -1,0 +1,142 @@
+--- a/replay/sim_conn.py
++++ b/replay/sim_conn.py
+@@ -74,6 +74,8 @@
+         try:
+             value = float(parts[1])
+             out[name] = round(out.get(name, 0.0) + value, 1)
++            if name == "pegaflow_rpc_requests_total.Internal error" and 'method="save_objects"' in parts[0]:
++                out["save_rpc_internal"] = out.get("save_rpc_internal", 0) + int(value)
+             if name == "pegaflow_rpc_requests_total.ok" and 'method="refresh_prefix"' in parts[0]:
+                 out["refresh_prefix_rpc_ok"] = out.get("refresh_prefix_rpc_ok", 0) + int(value)
+         except ValueError:
+@@ -163,6 +165,7 @@
+ 
+     def save(self, instance, objs):
+         objs = list(dict.fromkeys(objs))
++        unconfirmed = set()
+         for i in range(0, len(objs), SAVE_BATCH):
+             part = objs[i:i + SAVE_BATCH]
+             entries = [(o & 3, ((NS[o & 3], pfx(o >> 2)), 0, self.spans[o & 3])) for o in part]
+@@ -174,10 +177,17 @@
+                         writes.append(entry)
+                         self.rank_saves[rank][gid] += 1
+                 if writes:
+-                    futures.append(self.workers.submit(client.save_objects, instance, rank, writes))
+-            for future in futures:
+-                future.result()
+-        self.saved.update(objs)
++                    futures.append((rank, self.workers.submit(client.save_objects, instance, rank, writes)))
++            for rank, future in futures:
++                try:
++                    future.result()
++                except ValueError as exc:
++                    if not str(exc).startswith("save_objects rejected: Internal error: storage error: pinned pool exhausted while allocating "):
++                        raise
++                    self.rejected += 1
++                    unconfirmed.update(o for o in part if self.layout.namespaces[o & 3].roles[rank][1])
++        self.saved.update(o for o in objs if o not in unconfirmed)
++        return unconfirmed
+ 
+     def load(self, instance, plans):
+         if not plans:
+@@ -1033,11 +1043,11 @@
+                         if obj & 3 == 0:
+                             offered[offer_slot(obj >> 2, len(offered))] = 1
+                     wall = time.monotonic()
+-                    srv.save(a.instance, objs)
++                    unconfirmed = srv.save(a.instance, objs)
+                     st["save_wall_seconds"] += time.monotonic() - wall
+                     if a.dump:
+                         for obj in objs:
+-                            if obj & 3:
++                            if obj & 3 and obj not in unconfirmed:
+                                 first_saved_ck.setdefault(obj, now)
+                     conn.on_saved_through(step)
+                 for n,before,count in scheduled:
+@@ -1196,7 +1206,7 @@
+         refresh_sample = next((r["refresh_sample"] for r in results
+                                if r["refresh_sample"]), [])
+         gauges = [metrics(a.base_port + i + 1000) for i in range(a.p)]
+-        check_transport(gauges)
++        check_transport(gauges, rejected)
+         for i, (g, s) in enumerate(zip(gauges, stats, strict=True)):
+             if g.get("refresh_prefix_rpc_ok", 0) != s["refresh_rpcs"]:
+                 raise RuntimeError(f"server and connector disagree on refresh RPCs for P{i}")
+@@ -1230,7 +1240,7 @@
+             windows=rounds, worker_wakeups=wakeups, startup_seconds=ready-started,
+             replay_seconds=drained-ready, per_node=stats,
+             saved_total=saved_total,
+-            rejected=rejected,
++            rejected=rejected, save_rejection_reason="pinned_pool_exhausted",
+             connector=connstats,
+             refreshes=refreshes, refresh_sample=refresh_sample,
+             gauges=gauges,
+--- a/replay/transport_audit.py
++++ b/replay/transport_audit.py
+@@ -1,14 +1,19 @@
+ """Validate a final Prometheus scrape from every replay server."""
+ 
+ 
+-def check_transport(gauges):
++def check_transport(gauges, rejected=None):
+     failures = {}
+     for node, samples in enumerate(gauges):
+         errors = {}
++        expected = rejected[node] if rejected is not None else 0
++        if samples.get("save_rpc_internal", 0) != expected:
++            errors["save RPC internal / classified pool rejections"] = (samples.get("save_rpc_internal", 0), expected)
+         for name, value in samples.items():
+             if name == "error":
+                 errors[name] = value
+             elif value:
++                if name == "pegaflow_rpc_requests_total.Internal error" and value == expected:
++                    continue
+                 status_metric = name.startswith(("pegaflow_rdma_fetch_total_total.", "pegaflow_rpc_requests_total."))
+                 if (status_metric and not name.endswith(".ok")) or name.partition(".")[0] == "pegaflow_load_failures_total":
+                     errors[name] = value
+--- a/research/summarize_capacity.py
++++ b/research/summarize_capacity.py
+@@ -22,7 +22,7 @@
+         raise ValueError(f"GPU prefix read mode differs in {path}")
+     gauges = data["gauges"]
+     try:
+-        check_transport(gauges)
++        check_transport(gauges, data["rejected"])
+     except ValueError as exc:
+         raise ValueError(f"{path}: {exc}") from exc
+     n = reference["requests"]
+@@ -36,8 +36,10 @@
+         raise ValueError(f"wrong Kimi-K3 model layout in {path}")
+     if data["rdma_byte_divisor"] != 1728 or abs(data["scale"] * 1728 - 1) > 1e-12:
+         raise ValueError("RDMA staging and simulated object sizes disagree")
+-    if any(data["rejected"]) or any(g.get("error") for g in gauges):
+-        raise ValueError(f"rejected writes or unreadable gauges in {path}")
++    if len(data["rejected"]) != 8 or any(g.get("error") for g in gauges):
++        raise ValueError(f"unreadable gauges or missing rejection counters in {path}")
++    if any(data["rejected"]) and data.get("save_rejection_reason") != "pinned_pool_exhausted":
++        raise ValueError(f"unclassified rejected writes in {path}")
+     if any(s.get(k, 0) for s in data["connector"]
+            for k in ("pending_prefetches", "dropped_prefix_refreshes", "pinned_save_blocks")):
+         raise ValueError(f"incomplete connector operations in {path}")
+@@ -45,14 +47,21 @@
+         raise ValueError(f"GPU capacity exceeded in {path}")
+     # Missing/exited MetaServer can silently convert RDMA requests into misses.
+     stale_partials = 0
++    rejected_by_log = [0] * 8
+     for file in path.glob("*.log"):
+         with file.open(errors="replace") as lines:
+             for line in lines:
++                if "RPC [save_objects] failed:" in line:
++                    if "storage error: pinned pool exhausted while allocating " not in line or not file.stem.startswith("server-"):
++                        raise ValueError(f"unexpected save error in {file}: {line[:240]}")
++                    rejected_by_log[int(file.stem.split("-")[1])] += 1
+                 stale_partials += "GC: removing stale inflight block" in line
+                 if any(msg in line for msg in ("MetaServer query failed", "Address already in use",
+                                                "lookup failed", "refresh_prefix failed", "signal failed", "lease release failed",
+                                                "Failed to connect to MetaServer")):
+                     raise ValueError(f"{file} reports {line.strip()[:240]}")
++    if rejected_by_log != data["rejected"]:
++        raise ValueError(f"save rejection counters disagree with server logs in {path}")
+     rdma_bytes = 0
+     evictions = 0
+     demotions = {}
