@@ -33,5 +33,7 @@ case $policy in
     split) variant=adaptive; export REPLAY_BIN_DIR=$study/verified/split ;;
     *) exit 2 ;;
 esac
-out=$study/runs/$trace-$policy-$arm-$rep
+export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
+runs="runs-prefix-gpu-$REPLAY_GPU_BLOCKS"
+out=$study/$runs/$trace-$policy-$arm-$rep
 bash capacity_sweep.sh "$out" "$variant" "${gb}GB"

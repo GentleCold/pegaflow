@@ -1,0 +1,150 @@
+--- a/replay/capacity_sweep.sh
++++ b/replay/capacity_sweep.sh
+@@ -13,9 +13,16 @@
+ export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
+ export PATH=/root/kexi/pegaflow/python/.venv/bin:$PATH
+ export TOKIO_WORKER_THREADS=4 PEGAFLOW_REPLAY_BYTE_DIVISOR=1728
++# Single B300 TP8 replica: 96% of 275040 MiB/card minus its share of
++# 1560860324864 packed weight bytes. Other runtime allocations reduce actual KV.
++rank_bytes=$((275040 * 1024 * 1024 * 96 / 100 - 1560860324864 / 8))
++b300_max_blocks=$((rank_bytes / (24 * 884736)))
++# Use half the ceiling in policy studies to expose host and peer hits.
++gpu_blocks=${REPLAY_GPU_BLOCKS:-$((b300_max_blocks / 2))}
++[[ $gpu_blocks =~ ^[1-9][0-9]*$ ]] && (( gpu_blocks >= 2 )) || { echo "invalid GPU block budget: $gpu_blocks" >&2; exit 2; }
+ binaries=$(realpath "${REPLAY_BIN_DIR:-../descriptor-build}")
+ common=("$inputs/work.jsonl" "$drive/drive.jsonl" --fin "$drive/fin.json"
+-        --layout ../research/kimi-layout.json --p 8 --tp 8 --gpu 4429 --chunk 8192 --warm 0 --window 0.05
++        --layout ../research/kimi-layout.json --p 8 --tp 8 --gpu "$gpu_blocks" --chunk 8192 --warm 0 --window 0.05
+         --timing-profile ../research/timing-profile.json)
+ if [[ -n ${REPLAY_LIMIT:-} ]]; then
+     [[ $REPLAY_LIMIT =~ ^[1-9][0-9]*$ ]] || { echo "invalid request limit: $REPLAY_LIMIT" >&2; exit 2; }
+@@ -29,7 +36,8 @@
+     local scale=0.0005787037037037037 flags=()
+     local logical_bytes pool_gib
+     if [[ $cap == *GB ]]; then
+-        logical_bytes=$((${cap%GB} * 1000000000))
++        logical_bytes=$(python3 -c 'from decimal import Decimal; import sys; print(int(Decimal(sys.argv[1]) * 10**9))' "${cap%GB}")
++        (( logical_bytes > 0 )) || { echo "pool capacity must be positive" >&2; return 2; }
+         pool_gib=$(python3 -c 'import sys; print(int(sys.argv[1]) / 2**30)' "$logical_bytes")
+     else
+         logical_bytes=$((cap * 1073741824))
+@@ -65,13 +73,26 @@
+ }
+ if [[ $# -eq 3 ]]; then
+     case "$2" in base|stride|adaptive) ;; no-pressure) [[ $3 == 32768 ]] || exit 2;; *) echo "invalid policy: $2" >&2; exit 2;; esac
+-    [[ $3 =~ ^[1-9][0-9]*(GB)?$ ]] || { echo "expected integer GiB/P or decimal GB (e.g. 125GB)" >&2; exit 2; }
++    [[ $3 =~ ^([1-9][0-9]*|[0-9]+([.][0-9]{1,9})?GB)$ ]] || { echo "expected integer GiB/P or decimal GB (e.g. 62.5GB)" >&2; exit 2; }
+     run "$2" "$3" "${REPLAY_PORT_SLOT:-0}"
+     exit
+ elif [[ $# -ne 1 ]]; then
+     echo "usage: $0 OUTPUT [base|stride|adaptive GIB_PER_P]" >&2
+     exit 2
+ fi
++# Existing completed arms may have been run with a different default.
++python3 - "$root" "$gpu_blocks" <<'PYTHON'
++import json
++import sys
++from pathlib import Path
++root, budget = Path(sys.argv[1]), int(sys.argv[2])
++for status in root.glob("*/exit"):
++    if status.read_text().strip() != "0":
++        continue
++    cfg = json.loads(status.with_name("result.json").read_text())
++    if cfg["gpu"] != budget or cfg["route"] != "3p1d-prefix-pages":
++        sys.exit(f"GPU budget or route differs in {status.parent}; use a fresh output directory")
++PYTHON
+ jobs=${REPLAY_JOBS:-}
+ if [[ -z $jobs ]]; then
+     jobs=3
+--- a/replay/sim_conn.py
++++ b/replay/sim_conn.py
+@@ -2,7 +2,7 @@
+ """Replay requests through the connector V2 scheduler and PegaFlow server.
+ 
+ The KV payloads are synthetic. Route selection uses recorded proxy decisions
+-for real-run comparisons and the EPP model for traces without decisions.
++for real-run comparisons and the 3P1D prefix-aware rule for traces without decisions.
+ Use the base policy for no refresh hints and stride for fixed-interval hints.
+ """
+ 
+@@ -319,9 +319,46 @@
+                 proc.wait()
+ 
+ 
++class PrefixRouter:
++    """Apply the 3P1D proxy's cache-aware policy to chained replay page keys."""
++
++    def __init__(self, replicas, page_tokens):
++        self.page_tokens = page_tokens
++        self.capacity = 4096 * 640 // page_tokens
++        self.trees = [OrderedDict() for _ in range(replicas)]
++        self.load = [0] * replicas
++        self.why = {"picks": 0, "balance": 0, "cache": 0, "load": 0}
++
++    def pick(self, keys, prompt_tokens, now):
++        matches = [next((i for i, key in enumerate(keys) if key not in tree), len(keys))
++                   for tree in self.trees]
++        nodes = range(len(self.load))
++        least = min(nodes, key=lambda n: (self.load[n], len(self.trees[n]), n))
++        best = max(nodes, key=lambda n: (matches[n], -self.load[n], -n))
++        low, high = min(self.load), max(self.load)
++        if high - low > 2 and high > 1.5 * low:
++            node, reason = least, "balance"
++        elif matches[best] * self.page_tokens > 0.5 * prompt_tokens:
++            node, reason = best, "cache"
++        else:
++            node, reason = least, "load"
++        tree = self.trees[node]
++        for key in keys:
++            tree[key] = None
++            tree.move_to_end(key)
++        while len(tree) > self.capacity:
++            tree.popitem(last=False)
++        self.load[node] += 1
++        self.why["picks"] += 1
++        self.why[reason] += 1
++        return node
++
++    def release(self, node):
++        self.load[node] -= 1
++
++
+ class Router:
+-    """llm-d EPP prefill profile as the kimi-k28 deployment runs it — the only
+-    routing rule in this harness. Workload filter (waiting <= 20), concurrency
++    """llm-d EPP prefill profile as the kimi-k28 deployment ran it (historical diagnostics). Workload filter (waiting <= 20), concurrency
+     detector (in flight <= 25) and a compute-token burst filter (20 s) pick the
+     candidates; the winner maximises compute-token cost x1 + cache-hit-ratio
+     x10 + active-request x10, ties broken by a seeded draw. The hit ratio comes
+@@ -658,7 +695,7 @@
+         reqs = reqs[: a.limit]
+     fin = json.load(open(a.fin)) if a.fin else {}
+     timing = json.load(open(a.timing_profile)) if a.timing_profile else None
+-    router = Router(a.p)
++    router = PrefixRouter(a.p, BT)
+     # Nodes only share state through the servers, so each P node keeps its
+     # own event heap and own connector. The global order still matters
+     # (a query at node A must not see a save that happens later at node B),
+@@ -1169,9 +1206,9 @@
+             from offline_reference import references
+             reference = references(reqs, keys_of, BT, object_bytes, a.p, a.gpu, (250, 500, 1000, 1840))
+             a.write_reference.write_text(json.dumps(dict(reference=reference, route_sha256=route_digest.hexdigest(),
+-                                                        requests=len(reqs), prompt_tok=tot)) + "\n")
++                                                        gpu_blocks=a.gpu, requests=len(reqs), prompt_tok=tot)) + "\n")
+         print(json.dumps(dict(
+-            alpha=a.alpha, route="recorded" if recorded else "epp",
++            alpha=a.alpha, route="recorded" if recorded else "3p1d-prefix-pages",
+             route_why=router.why, route_sha256=route_digest.hexdigest(),
+             gpu=a.gpu, local_tokens=loc, external_tokens=ext, policy=a.policy,
+             tp=a.tp, pool_gib=a.pool_gib, scale=a.scale, pool_shards=a.pool_shards,
+--- a/research/summarize_capacity.py
++++ b/research/summarize_capacity.py
+@@ -28,7 +28,7 @@
+             reference["route_sha256"], reference["prompt_tok"], n):
+         raise ValueError(f"workload or routing differs in {path}")
+     if (len(gauges), data["p"], data["gpu"], data["tp"], data["chunk"], data["pool_gib"], data["route_why"]["picks"]) != (
+-            8, 8, 4429, 8, 8192, capacity, n):
++            8, 8, reference.get("gpu_blocks", 4429), 8, 8192, capacity, n):
+         raise ValueError(f"geometry or requests differ in {path}")
+     if data["model"] != "moonshotai/Kimi-K3" or data["page_tokens"] != PAGE or data["object_bytes"] != [42467328, 162791424, 162791424, 162791424]:
+         raise ValueError(f"wrong Kimi-K3 model layout in {path}")

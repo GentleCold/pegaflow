@@ -2,11 +2,16 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 POLICIES = {"base": "base", "single": "stride", "split": "adaptive"}
 ARMS = ("old", "bytes", "demand", "both")
+PREFIX_ROUTES = {
+    "kimi": "257266988e1df21c92764e8dd19d9ec9457a3052f2578854ded14eb0f5d91bcd",
+    "agentx": "8e2409ab3dc94861cf8b09ceadddd081437323ce147db8ebff95ed02ff211b35",
+}
 
 
 def json_lines(path):
@@ -15,14 +20,16 @@ def json_lines(path):
             yield json.loads(line)
 
 
-def audit(root, folder, trace, cap, policy, arm):
+def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical):
     from summarize_capacity import read_run
 
     limit, warm = (10014, 2022) if trace == "kimi" else (3956, 755)
     ref = root / "policy-study" / f"short-{limit}" / f"fixed-base-{trace}/base-250/reference.json"
-    rows, stats = read_run(
-        folder, json.loads(ref.read_text()), POLICIES[policy], cap * 10**9 / 2**30
-    )
+    reference = json.loads(ref.read_text())
+    reference["gpu_blocks"] = gpu_blocks
+    if not historical:
+        reference["route_sha256"] = PREFIX_ROUTES[trace]
+    rows, stats = read_run(folder, reference, POLICIES[policy], cap * 10**9 / 2**30)
     cfg = json.loads((folder / "result.json").read_text())
     assert (
         cfg["pool_shards"],
@@ -30,7 +37,7 @@ def audit(root, folder, trace, cap, policy, arm):
         cfg["route"],
         cfg["blockwise_alloc"],
         cfg["window"],
-    ) == (1, "fcfs-aligned", "epp", False, 0.05)
+    ) == (1, "fcfs-aligned", "epp" if historical else "3p1d-prefix-pages", False, 0.05)
     assert cfg["alpha"] == 0.15
     assert all(
         g.get("pegaflow_cache_class_demotions_total.transfer_release", 0) > 0 for g in cfg["gauges"]
@@ -101,6 +108,7 @@ def audit(root, folder, trace, cap, policy, arm):
         assert unused_replaced + unused_miss == served - consumed
     scored = rows[warm:]
     return {
+        "gpu_blocks": cfg["gpu"],
         "requests": len(scored),
         "prompt": sum(r[4] for r in scored),
         "hit_tokens": 768 * sum(r[6] for r in scored),
@@ -126,23 +134,25 @@ def audit(root, folder, trace, cap, policy, arm):
     }
 
 
-def collect(root, partial, repeat, factorial=False):
+def collect(root, partial, repeat, factorial=False, historical=False):
     sys.path.insert(0, str(root / "research"))
-    study = root / "policy-study/byte-demand/runs"
+    gpu_blocks = 4429 if historical else int(os.environ.get("REPLAY_GPU_BLOCKS", 1925))
+    runs = "runs" if historical else f"runs-prefix-gpu-{gpu_blocks}"
+    study = root / "policy-study/byte-demand" / runs
     pairs = [("base", "old"), ("base", "both"), ("single", "both")]
     if factorial:
         arms = ARMS if repeat == 1 else ("old", "both")
         pairs = [(policy, arm) for policy in POLICIES for arm in arms]
     result = {}
     for trace in ("kimi", "agentx"):
-        for cap in (125, 250):
+        for cap in (125, 250) if historical else (62.5, 125, 250):
             for policy, arm in pairs:
                 name = POLICIES[policy]
                 folder = study / f"{trace}-{policy}-{arm}-{repeat}" / f"{name}-{cap}GB"
                 if partial and not (folder / "exit").is_file():
                     continue
                 key = f"{trace}-{cap}-{policy}-{arm}"
-                result[key] = audit(root, folder, trace, cap, policy, arm)
+                result[key] = audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical)
     for trace in ("kimi", "agentx"):
         assert (
             len(
@@ -167,9 +177,19 @@ if __name__ == "__main__":
         action="store_true",
         help="include the historical treatment matrix and split policy",
     )
+    parser.add_argument(
+        "--historical", action="store_true", help="read archived EPP 4,429-block runs"
+    )
     args = parser.parse_args()
     print(
         json.dumps(
-            collect(args.root.resolve(), args.partial, args.repeat, args.factorial), indent=2
+            collect(
+                args.root.resolve(),
+                args.partial,
+                args.repeat,
+                args.factorial,
+                args.historical,
+            ),
+            indent=2,
         )
     )
