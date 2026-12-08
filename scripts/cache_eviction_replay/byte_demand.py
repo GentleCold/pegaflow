@@ -20,13 +20,14 @@ def json_lines(path):
             yield json.loads(line)
 
 
-def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical):
+def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical, gpu_prefix_read):
     from summarize_capacity import read_run
 
     limit, warm = (10014, 2022) if trace == "kimi" else (3956, 755)
     ref = root / "policy-study" / f"short-{limit}" / f"fixed-base-{trace}/base-250/reference.json"
     reference = json.loads(ref.read_text())
     reference["gpu_blocks"] = gpu_blocks
+    reference["gpu_prefix_read"] = gpu_prefix_read
     if not historical:
         reference["route_sha256"] = PREFIX_ROUTES[trace]
     rows, stats = read_run(folder, reference, POLICIES[policy], cap * 10**9 / 2**30)
@@ -38,6 +39,9 @@ def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical):
         cfg["blockwise_alloc"],
         cfg["window"],
     ) == (1, "fcfs-aligned", "epp" if historical else "3p1d-prefix-pages", False, 0.05)
+    assert cfg.get("gpu_prefix_read", True) == gpu_prefix_read
+    if not gpu_prefix_read:
+        assert cfg["local_tokens"] == 0 and all(row[5] == 0 for row in rows)
     assert cfg["alpha"] == 0.15
     assert all(
         g.get("pegaflow_cache_class_demotions_total.transfer_release", 0) > 0 for g in cfg["gauges"]
@@ -109,6 +113,7 @@ def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical):
     scored = rows[warm:]
     return {
         "gpu_blocks": cfg["gpu"],
+        "gpu_prefix_read": gpu_prefix_read,
         "requests": len(scored),
         "prompt": sum(r[4] for r in scored),
         "hit_tokens": 768 * sum(r[6] for r in scored),
@@ -137,7 +142,10 @@ def audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical):
 def collect(root, partial, repeat, factorial=False, historical=False):
     sys.path.insert(0, str(root / "research"))
     gpu_blocks = 4429 if historical else int(os.environ.get("REPLAY_GPU_BLOCKS", 1925))
-    runs = "runs" if historical else f"runs-prefix-gpu-{gpu_blocks}"
+    prefix_read = "1" if historical else os.environ.get("REPLAY_GPU_PREFIX_READ", "1")
+    if prefix_read not in {"0", "1"}:
+        raise ValueError("expected REPLAY_GPU_PREFIX_READ=0 or 1")
+    runs = "runs" if historical else f"runs-deep-gpu-{gpu_blocks}-read-{prefix_read}"
     study = root / "policy-study/byte-demand" / runs
     pairs = [("base", "old"), ("base", "both"), ("single", "both")]
     if factorial:
@@ -152,7 +160,17 @@ def collect(root, partial, repeat, factorial=False, historical=False):
                 if partial and not (folder / "exit").is_file():
                     continue
                 key = f"{trace}-{cap}-{policy}-{arm}"
-                result[key] = audit(root, folder, trace, cap, policy, arm, gpu_blocks, historical)
+                result[key] = audit(
+                    root,
+                    folder,
+                    trace,
+                    cap,
+                    policy,
+                    arm,
+                    gpu_blocks,
+                    historical,
+                    prefix_read == "1",
+                )
     for trace in ("kimi", "agentx"):
         assert (
             len(

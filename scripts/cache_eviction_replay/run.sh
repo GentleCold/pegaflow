@@ -34,6 +34,11 @@ case $policy in
     *) exit 2 ;;
 esac
 export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
-runs="runs-prefix-gpu-$REPLAY_GPU_BLOCKS"
+export REPLAY_GPU_PREFIX_READ=${REPLAY_GPU_PREFIX_READ:-1}
+case $REPLAY_GPU_PREFIX_READ in
+    0|1) ;;
+    *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
+esac
+runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS-read-$REPLAY_GPU_PREFIX_READ"
 out=$study/$runs/$trace-$policy-$arm-$rep
 bash capacity_sweep.sh "$out" "$variant" "${gb}GB"

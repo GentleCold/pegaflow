@@ -42,7 +42,22 @@
                  );
              }
              inner.pressured |= !removed.is_empty();
-@@ -1162,15 +1181,42 @@
+@@ -485,9 +504,11 @@
+             return;
+         };
+         if let Some(bin_step) = std::num::NonZeroUsize::new(keep_step_tokens) {
+-            let mut seen_bins = HashSet::new();
+-            for &t in earlier {
+-                if seen_bins.insert((t - 1) / bin_step) || forks.contains(&t) {
++            let mut positions = earlier.iter().copied().peekable();
++            while let Some(t) = positions.next() {
++                let bin = (t - 1) / bin_step;
++                let last_in_bin = positions.peek().is_none_or(|&next| (next - 1) / bin_step != bin);
++                if last_in_bin || forks.contains(&t) {
+                     keep_anchors_asc.push(t);
+                 } else {
+                     drop_ckpt_asc.push(t);
+@@ -1162,15 +1183,42 @@
      }
  }
  
@@ -86,7 +101,7 @@
              break;
          }
  
-@@ -1182,6 +1228,13 @@
+@@ -1182,6 +1230,13 @@
              break;
          };
          if inner.cache.is_cache_owned_only(&key) {
@@ -100,11 +115,10 @@
              let block = remove_lru(inner, class)
                  .expect("cache-owned LRU candidate must remain resident while locked");
              removed.push(block);
-@@ -1220,6 +1273,18 @@
-     use std::time::Duration;
+@@ -1221,6 +1276,18 @@
  
      use super::*;
-+
+ 
 +    #[test]
 +    fn byte_budget_stops_before_overflow_and_allows_one_oversized_object() {
 +        let mut batch = ReclaimBudget::new(100);
@@ -116,6 +130,110 @@
 +        assert!(batch.take(101));
 +        assert!(!batch.take(1));
 +    }
- 
++
      fn make_cache() -> ReadCache {
          ReadCache::new(1 << 20, false, None)
+     }
+@@ -1792,10 +1859,10 @@
+             cache.batch_insert(ck.keys.iter().cloned().map(|k| (k, make_block())).collect());
+             cache.refresh_prefix(&[full], &[ck], &[], 4);
+         };
+-        observe(&[1, 2, 3]);
++        observe(&[1, 2, 3, 7]);
+         let fork = BlockKey::new("state".into(), vec![2]);
+         assert_class(&cache, &fork, ResidentClass::Reclaimable);
+-        observe(&[1, 2, 4, 5]);
++        observe(&[1, 2, 4, 5, 6]);
+         assert_class(&cache, &fork, ResidentClass::Retained);
+         // A new interior checkpoint next to the fork still follows the fixed grid.
+         assert_class(
+@@ -1804,7 +1871,7 @@
+             ResidentClass::Reclaimable,
+         );
+         cache.remove_all();
+-        observe(&[1, 2, 4]);
++        observe(&[1, 2, 4, 5]);
+         assert_class(&cache, &fork, ResidentClass::Reclaimable);
+     }
+ 
+@@ -1877,27 +1944,27 @@
+             window_tokens: 0,
+         };
+         // keep_step_tokens = 512:
+-        //   bin 0 = [1..=512]: c0(256) kept, c1(512) dropped
+-        //   bin 1 = [513..=1024]: c2(768) kept, c3(1024) dropped
++        //   bin 0 = [1..=512]: c1(512) kept, c0(256) dropped
++        //   bin 1 = [513..=1024]: c3(1024) kept, c2(768) dropped
+         //   tip = c4(1280) always kept.
+         assert_eq!(cache.refresh_prefix(&[fg], &[cg], &[], 512), 2);
+         assert_class(&cache, &full[0], ResidentClass::Reclaimable);
+-        assert_class(&cache, &ckpt[1], ResidentClass::Reclaimable);
+-        assert_class(&cache, &ckpt[3], ResidentClass::Reclaimable);
+-        for &b in &[0usize, 2, 4] {
++        assert_class(&cache, &ckpt[0], ResidentClass::Reclaimable);
++        assert_class(&cache, &ckpt[2], ResidentClass::Reclaimable);
++        for &b in &[1usize, 3, 4] {
+             assert_class(&cache, &ckpt[b], ResidentClass::Retained);
+         }
+ 
+-        // Reclaimable order: full[0] (in-class refreshed before demote) then dropped ckpts L->R: c1, c3.
++        // Reclaimable order: full[0] (in-class refreshed before demote) then dropped ckpts L->R: c0, c2.
+         let rec: Vec<BlockKey> = cache
+             .remove_lru_batch(3)
+             .into_iter()
+             .map(|(k, _)| k)
+             .collect();
+-        assert_eq!(rec, vec![full[0].clone(), ckpt[1].clone(), ckpt[3].clone()]);
++        assert_eq!(rec, vec![full[0].clone(), ckpt[0].clone(), ckpt[2].clone()]);
+ 
+         // Retained order: trailing full[11], full[10], then interleaved right->left:
+-        // c4(1280) -> f9..f6 -> c2(768) -> f5..f2 -> c0(256) -> f1 (f0 already evicted from reclaimable).
++        // c4(1280) -> f9..f8 -> c3(1024) -> f7..f4 -> c1(512) -> f3..f1 (f0 already evicted from reclaimable).
+         let ret: Vec<BlockKey> = cache
+             .remove_lru_batch(20)
+             .into_iter()
+@@ -1911,14 +1978,14 @@
+                 ckpt[4].clone(),
+                 full[9].clone(),
+                 full[8].clone(),
++                ckpt[3].clone(),
+                 full[7].clone(),
+                 full[6].clone(),
+-                ckpt[2].clone(),
+                 full[5].clone(),
+                 full[4].clone(),
++                ckpt[1].clone(),
+                 full[3].clone(),
+                 full[2].clone(),
+-                ckpt[0].clone(),
+                 full[1].clone(),
+             ]
+         );
+@@ -2013,20 +2080,20 @@
+             window_tokens: 127,
+         };
+         // keep_step_tokens = 512:
+-        //   bin 0 [1..=512]: keep c0(128), drop c2(384)
+-        //   bin 1 [513..=1024]: keep c4(640), drop c5(768)
++        //   bin 0 [1..=512]: keep c2(384), drop c0(128)
++        //   bin 1 [513..=1024]: keep c5(768), drop c4(640)
+         //   tip: keep c7(1024)
+-        // Kept SWA blocks match kept checkpoints: w0, w4, w7; dropped SWA: w1, w2, w3, w5, w6.
+-        // Total demoted = 2 ckpt (c2, c5) + 5 win (w1, w2, w3, w5, w6) = 7.
++        // Kept SWA blocks match kept checkpoints: w2, w5, w7; dropped SWA: w0, w1, w3, w4, w6.
++        // Total demoted = 2 ckpt (c0, c4) + 5 win (w0, w1, w3, w4, w6) = 7.
+         assert_eq!(cache.refresh_prefix(&[fg], &[cg], &[wg], 512), 7);
+-        for &b in &[0usize, 4, 7] {
++        for &b in &[2usize, 5, 7] {
+             assert_class(&cache, &ckpt[b], ResidentClass::Retained);
+             assert_class(&cache, &win[b], ResidentClass::Retained);
+         }
+-        for &b in &[2usize, 5] {
++        for &b in &[0usize, 4] {
+             assert_class(&cache, &ckpt[b], ResidentClass::Reclaimable);
+         }
+-        for &b in &[1usize, 2, 3, 5, 6] {
++        for &b in &[0usize, 1, 3, 4, 6] {
+             assert_class(&cache, &win[b], ResidentClass::Reclaimable);
+         }
+     }

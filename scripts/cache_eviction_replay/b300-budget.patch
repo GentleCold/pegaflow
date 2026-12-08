@@ -1,6 +1,6 @@
 --- a/replay/capacity_sweep.sh
 +++ b/replay/capacity_sweep.sh
-@@ -13,9 +13,16 @@
+@@ -13,10 +13,22 @@
  export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
  export PATH=/root/kexi/pegaflow/python/.venv/bin:$PATH
  export TOKIO_WORKER_THREADS=4 PEGAFLOW_REPLAY_BYTE_DIVISOR=1728
@@ -16,9 +16,15 @@
 -        --layout ../research/kimi-layout.json --p 8 --tp 8 --gpu 4429 --chunk 8192 --warm 0 --window 0.05
 +        --layout ../research/kimi-layout.json --p 8 --tp 8 --gpu "$gpu_blocks" --chunk 8192 --warm 0 --window 0.05
          --timing-profile ../research/timing-profile.json)
++case ${REPLAY_GPU_PREFIX_READ:-1} in
++    0) common+=(--disable-gpu-prefix-read) ;;
++    1) ;;
++    *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
++esac
  if [[ -n ${REPLAY_LIMIT:-} ]]; then
      [[ $REPLAY_LIMIT =~ ^[1-9][0-9]*$ ]] || { echo "invalid request limit: $REPLAY_LIMIT" >&2; exit 2; }
-@@ -29,7 +36,8 @@
+     common+=(--limit "$REPLAY_LIMIT")
+@@ -29,7 +41,8 @@
      local scale=0.0005787037037037037 flags=()
      local logical_bytes pool_gib
      if [[ $cap == *GB ]]; then
@@ -28,7 +34,7 @@
          pool_gib=$(python3 -c 'import sys; print(int(sys.argv[1]) / 2**30)' "$logical_bytes")
      else
          logical_bytes=$((cap * 1073741824))
-@@ -65,13 +73,26 @@
+@@ -65,13 +78,27 @@
  }
  if [[ $# -eq 3 ]]; then
      case "$2" in base|stride|adaptive) ;; no-pressure) [[ $3 == 32768 ]] || exit 2;; *) echo "invalid policy: $2" >&2; exit 2;; esac
@@ -41,7 +47,7 @@
      exit 2
  fi
 +# Existing completed arms may have been run with a different default.
-+python3 - "$root" "$gpu_blocks" <<'PYTHON'
++python3 - "$root" "$gpu_blocks" "${REPLAY_GPU_PREFIX_READ:-1}" <<'PYTHON'
 +import json
 +import sys
 +from pathlib import Path
@@ -50,7 +56,8 @@
 +    if status.read_text().strip() != "0":
 +        continue
 +    cfg = json.loads(status.with_name("result.json").read_text())
-+    if cfg["gpu"] != budget or cfg["route"] != "3p1d-prefix-pages":
++    if (cfg["gpu"] != budget or cfg["route"] != "3p1d-prefix-pages"
++            or cfg.get("gpu_prefix_read", True) != bool(int(sys.argv[3]))):
 +        sys.exit(f"GPU budget or route differs in {status.parent}; use a fresh output directory")
 +PYTHON
  jobs=${REPLAY_JOBS:-}
@@ -116,7 +123,16 @@
      detector (in flight <= 25) and a compute-token burst filter (20 s) pick the
      candidates; the winner maximises compute-token cost x1 + cache-hit-ratio
      x10 + active-request x10, ties broken by a seeded draw. The hit ratio comes
-@@ -658,7 +695,7 @@
+@@ -553,6 +590,8 @@
+     ap.add_argument("--pool-devices", nargs="+", help="physical CUDA devices for mapped host pools "
+                     "on no-op servers with logical rank registration")
+     ap.add_argument("--pool-gib", type=float, default=500)
++    ap.add_argument("--disable-gpu-prefix-read", action="store_true",
++                    help="skip native cross-request GPU prefix lookup while retaining active KV and external loads")
+     ap.add_argument("--gpu", type=int, default=800)
+     ap.add_argument("--p", type=int, default=8)
+     ap.add_argument("--tp", type=int, help="tensor-parallel KV shards per node (defaults to the model layout)")
+@@ -658,7 +697,7 @@
          reqs = reqs[: a.limit]
      fin = json.load(open(a.fin)) if a.fin else {}
      timing = json.load(open(a.timing_profile)) if a.timing_profile else None
@@ -125,21 +141,83 @@
      # Nodes only share state through the servers, so each P node keeps its
      # own event heap and own connector. The global order still matters
      # (a query at node A must not see a save that happens later at node B),
-@@ -1169,9 +1206,9 @@
+@@ -802,7 +841,7 @@
+                 L = r["prompt"]
+                 rid = rid_of(n)
+                 if n not in native_requests:
+-                    native_requests[n] = gpu.request(rid, L, keys)
++                    native_requests[n] = gpu.request(rid, L, keys, skip_prefix_read=a.disable_gpu_prefix_read)
+                 gpu_req = native_requests[n]
+                 hit, local_tokens, junction_tokens = gpu.lookup(gpu_req)
+                 lb, local_junction = local_tokens // BT, junction_tokens // BT
+@@ -1167,13 +1206,15 @@
+         index_stats = dict(queries=asked, empty_queries=empty, pruned_hashes=pruned)
+         if a.write_reference:
              from offline_reference import references
-             reference = references(reqs, keys_of, BT, object_bytes, a.p, a.gpu, (250, 500, 1000, 1840))
+-            reference = references(reqs, keys_of, BT, object_bytes, a.p, a.gpu, (250, 500, 1000, 1840))
++            reference = references(reqs, keys_of, BT, object_bytes, a.p, a.gpu, (250, 500, 1000, 1840),
++                                   gpu_prefix_read=not a.disable_gpu_prefix_read)
              a.write_reference.write_text(json.dumps(dict(reference=reference, route_sha256=route_digest.hexdigest(),
--                                                        requests=len(reqs), prompt_tok=tot)) + "\n")
-+                                                        gpu_blocks=a.gpu, requests=len(reqs), prompt_tok=tot)) + "\n")
++                                                        gpu_blocks=a.gpu, gpu_prefix_read=not a.disable_gpu_prefix_read,
+                                                         requests=len(reqs), prompt_tok=tot)) + "\n")
          print(json.dumps(dict(
 -            alpha=a.alpha, route="recorded" if recorded else "epp",
 +            alpha=a.alpha, route="recorded" if recorded else "3p1d-prefix-pages",
              route_why=router.why, route_sha256=route_digest.hexdigest(),
-             gpu=a.gpu, local_tokens=loc, external_tokens=ext, policy=a.policy,
+-            gpu=a.gpu, local_tokens=loc, external_tokens=ext, policy=a.policy,
++            gpu=a.gpu, gpu_prefix_read=not a.disable_gpu_prefix_read, local_tokens=loc, external_tokens=ext, policy=a.policy,
              tp=a.tp, pool_gib=a.pool_gib, scale=a.scale, pool_shards=a.pool_shards,
+             pool_devices=a.pool_devices, blockwise_alloc=a.blockwise_alloc,
+             rdma_byte_divisor=int(os.environ.get("PEGAFLOW_REPLAY_BYTE_DIVISOR", "1")), p=a.p, chunk=a.chunk,
+--- a/replay/native_gpu.py
++++ b/replay/native_gpu.py
+@@ -104,10 +104,10 @@
+         return blocks
+ 
+     @staticmethod
+-    def request(rid, length, keys):
++    def request(rid, length, keys, *, skip_prefix_read=False):
+         return SimpleNamespace(request_id=rid, num_tokens=length, num_prompt_tokens=length,
+                                num_computed_tokens=0, num_in_flight_tokens=0, num_preemptions=0,
+-                               shared_prefix_boundary=0, skip_reading_prefix_cache=False,
++                               shared_prefix_boundary=0, skip_reading_prefix_cache=skip_prefix_read,
+                                block_hashes=[k.to_bytes(8, "little") + b"\x00" * 24 for k in keys],
+                                status=RequestStatus.WAITING)
+ 
+--- a/replay/offline_reference.py
++++ b/replay/offline_reference.py
+@@ -4,7 +4,7 @@
+ from array import array
+ 
+ 
+-def references(reqs, keys_of, page_tokens, object_bytes, nodes, gpu_blocks, capacities):
++def references(reqs, keys_of, page_tokens, object_bytes, nodes, gpu_blocks, capacities, *, gpu_prefix_read=True):
+     # Compress opaque hashes once; occurrence indices fit in 32 bits on this trace.
+     ids = {}
+     stream = array("I")
+@@ -86,8 +86,9 @@
+ 
+     den = sum(r["prompt"] for r in reqs)
+     rows = []
++    reusable_gpu_slots = gpu_blocks - 1 if gpu_prefix_read else 0
+     for gib in capacities:
+-        slots = nodes * (int(gib * 2 ** 30) // object_bytes + gpu_blocks - 1)
++        slots = nodes * (int(gib * 2 ** 30) // object_bytes + reusable_gpu_slots)
+         hits = (unbounded_page_hits if distinct_in_request and slots >= peak_live else min_hits(slots)) * page_tokens
+         rows.append(dict(gib_per_node=gib, pooled_slots=slots, hit_tokens=hits,
+                          pct=100 * hits / den))
 --- a/research/summarize_capacity.py
 +++ b/research/summarize_capacity.py
-@@ -28,7 +28,7 @@
+@@ -18,6 +18,8 @@
+     if status != "0":
+         raise ValueError(f"replay {path} exited with status {status}")
+     data = json.loads((path / "result.json").read_text())
++    if "gpu_prefix_read" in reference and data.get("gpu_prefix_read", True) != reference["gpu_prefix_read"]:
++        raise ValueError(f"GPU prefix read mode differs in {path}")
+     gauges = data["gauges"]
+     try:
+         check_transport(gauges)
+@@ -28,7 +30,7 @@
              reference["route_sha256"], reference["prompt_tok"], n):
          raise ValueError(f"workload or routing differs in {path}")
      if (len(gauges), data["p"], data["gpu"], data["tp"], data["chunk"], data["pool_gib"], data["route_why"]["picks"]) != (
