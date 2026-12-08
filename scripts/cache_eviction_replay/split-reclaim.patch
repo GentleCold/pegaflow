@@ -1,0 +1,414 @@
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -258,68 +258,91 @@
+     }
+ 
+     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
++        self.remove_lru_batch_bounded(batch_size, u64::MAX)
++    }
++
++    pub(super) fn remove_lru_batch_bounded(
++        &self,
++        batch_size: usize,
++        max_bytes: u64,
++    ) -> Vec<(BlockKey, Arc<SealedBlock>)> {
+         let removed = {
+             let mut inner = self.inner.lock();
+             let mut removed = Vec::with_capacity(batch_size);
++            let mut budget = ReclaimBudget::new(max_bytes);
+             remove_lru_batch_from_class(
+                 &mut inner,
+                 ResidentClass::Reclaimable,
+                 batch_size,
++                &mut budget,
+                 &mut removed,
+             );
+             if inner.p2.is_active() {
+-                while removed.len() < batch_size {
++                while !budget.stopped && removed.len() < batch_size {
+                     let before = removed.len();
+                     if p2_pool1_over(&inner) {
+-                        p2_pool1_evict(&mut inner, batch_size, false, &mut removed);
++                        p2_pool1_evict(&mut inner, batch_size, false, &mut budget, &mut removed);
+                     } else {
+                         remove_lru_batch_pool0(
+                             &mut inner,
+                             ResidentClass::Reclaimable,
+                             batch_size,
+                             true,
++                            &mut budget,
+                             &mut removed,
+                         );
+-                        if removed.len() < batch_size && !p2_pool1_over(&inner) {
++                        if !budget.stopped && removed.len() < batch_size && !p2_pool1_over(&inner) {
+                             remove_lru_batch_pool0(
+                                 &mut inner,
+                                 ResidentClass::Retained,
+                                 batch_size,
+                                 true,
++                                &mut budget,
+                                 &mut removed,
+                             );
+                         }
+                     }
+-                    if removed.len() == before {
++                    if !budget.stopped && removed.len() == before {
+                         // One pool is exhausted or entirely pinned: drain whichever can yield.
+-                        p2_pool1_evict(&mut inner, batch_size, true, &mut removed);
+-                        if removed.len() < batch_size {
++                        p2_pool1_evict(&mut inner, batch_size, true, &mut budget, &mut removed);
++                        if !budget.stopped && removed.len() < batch_size {
+                             remove_lru_batch_pool0(
+                                 &mut inner,
+                                 ResidentClass::Reclaimable,
+                                 batch_size,
+                                 false,
++                                &mut budget,
+                                 &mut removed,
+                             );
+                         }
+-                        if removed.len() < batch_size {
++                        if !budget.stopped && removed.len() < batch_size {
+                             remove_lru_batch_pool0(
+                                 &mut inner,
+                                 ResidentClass::Retained,
+                                 batch_size,
+                                 false,
++                                &mut budget,
+                                 &mut removed,
+                             );
+                         }
+                         break;
+                     }
+                 }
+-            } else if removed.len() < batch_size {
++            } else if !budget.stopped && removed.len() < batch_size {
+                 remove_lru_batch_from_class(
+                     &mut inner,
+                     ResidentClass::Retained,
+                     batch_size,
++                    &mut budget,
+                     &mut removed,
++                );
++            }
++            if std::env::var_os("REPLAY_AUDIT_RECLAIM").is_some() {
++                eprintln!(
++                    "RECLAIM_BYTES {} {} {}",
++                    removed.len(),
++                    budget.bytes,
++                    max_bytes
+                 );
+             }
+             inner.pressured |= !removed.is_empty();
+@@ -460,7 +483,7 @@
+     ) -> usize {
+         let mut inner = self.inner.lock();
+         p2_learn_groups(&mut inner, checkpoint_groups, window_groups);
+-        if inner.p2.replay_quota {
++        if inner.p2.checkpoint_quota {
+             p2_evaluate_signal(&mut inner, full_groups, checkpoint_groups, window_groups, local_tokens);
+         }
+         0
+@@ -765,15 +788,42 @@
+     None
+ }
+ 
++struct ReclaimBudget {
++    limit: u64,
++    bytes: u64,
++    stopped: bool,
++}
++
++impl ReclaimBudget {
++    fn new(limit: u64) -> Self {
++        Self {
++            limit,
++            bytes: 0,
++            stopped: false,
++        }
++    }
++
++    fn take(&mut self, bytes: u64) -> bool {
++        if self.stopped || (self.bytes != 0 && bytes > self.limit.saturating_sub(self.bytes)) {
++            self.stopped = true;
++            return false;
++        }
++        self.bytes = self.bytes.saturating_add(bytes);
++        self.stopped = self.bytes >= self.limit;
++        true
++    }
++}
++
+ fn remove_lru_batch_from_class(
+     inner: &mut ReadCacheInner,
+     class: ResidentClass,
+     batch_size: usize,
++    budget: &mut ReclaimBudget,
+     removed: &mut Vec<RemovedResident>,
+ ) {
+     let candidates = class_lru(inner, class).len();
+     for _ in 0..candidates {
+-        if removed.len() == batch_size {
++        if budget.stopped || removed.len() == batch_size {
+             break;
+         }
+ 
+@@ -785,6 +835,13 @@
+             break;
+         };
+         if inner.cache.is_cache_owned_only(&key) {
++            let bytes = class_lru(inner, class)
++                .peek(&key)
++                .expect("resident key")
++                .bytes;
++            if !budget.take(bytes) {
++                break;
++            }
+             let block = remove_lru(inner, class)
+                 .expect("cache-owned LRU candidate must remain resident while locked");
+             removed.push(block);
+@@ -849,8 +906,7 @@
+ }
+ 
+ struct TwoPoolState {
+-    replay_quota: bool,
+-    replay_random: bool,
++    checkpoint_quota: bool,
+     replay_skip_tip: bool,
+     /// Target byte share of pool0 (full attention), in `[0.10, 0.99]`.
+     q_full: f64,
+@@ -882,12 +938,11 @@
+ impl TwoPoolState {
+     fn new(cap_bytes: u64) -> Self {
+         Self {
+-            replay_quota: std::env::var_os("REPLAY_SPLIT_QUOTA").is_some(),
+-            replay_random: std::env::var_os("REPLAY_SPLIT_RANDOM").is_some(),
++            checkpoint_quota: false,
+             replay_skip_tip: std::env::var_os("REPLAY_SPLIT_SKIP_TIP").is_some(),
+             q_full: P2_INITIAL_FULL_SHARE,
+             cap_bytes: cap_bytes.max(1),
+-            sec_policy: Pool1EvictPolicy::Lru,
++            sec_policy: Pool1EvictPolicy::Random,
+             sec_ns: HashSet::new(),
+             sec_bytes: 0,
+             pos: HashMap::new(),
+@@ -901,7 +956,13 @@
+             a0: 0.0,
+             a1: 0.0,
+             nq: 0,
+-            rng: 0x2545_F491_4F6C_DD1D,
++            rng: std::env::var("REPLAY_CHECKPOINT_SEED")
++                .ok()
++                .map(|value| {
++                    value.parse::<u64>().expect("invalid REPLAY_CHECKPOINT_SEED")
++                })
++                .unwrap_or(0x2545_F491_4F6C_DD1D)
++                .max(1),
+         }
+     }
+ 
+@@ -918,10 +979,12 @@
+         let sec_ns = std::mem::take(&mut self.sec_ns);
+         let q_full = self.q_full;
+         let sec_policy = self.sec_policy;
++        let checkpoint_quota = self.checkpoint_quota;
+         *self = Self::new(cap_bytes);
+         self.sec_ns = sec_ns;
+         self.q_full = q_full;
+         self.sec_policy = sec_policy;
++        self.checkpoint_quota = checkpoint_quota;
+     }
+ 
+     fn ghost_budget(&self) -> u64 {
+@@ -1042,7 +1105,10 @@
+     window_groups: &[PrefixBlockGroup],
+ ) {
+     let mut newly_added = HashSet::new();
+-    if checkpoint_groups.is_empty() && !window_groups.is_empty() && inner.p2.sec_ns.is_empty() {
++    if !checkpoint_groups.is_empty() {
++        inner.p2.checkpoint_quota = true;
++        inner.p2.sec_policy = Pool1EvictPolicy::Random;
++    } else if !window_groups.is_empty() && inner.p2.sec_ns.is_empty() {
+         inner.p2.sec_policy = window_pool1_policy();
+     }
+     for g in checkpoint_groups.iter().chain(window_groups) {
+@@ -1074,7 +1140,7 @@
+ }
+ 
+ fn p2_pool1_over(inner: &ReadCacheInner) -> bool {
+-    if inner.p2.replay_quota {
++    if inner.p2.checkpoint_quota {
+         let total = inner
+             .class_bytes
+             .reclaimable
+@@ -1122,6 +1188,7 @@
+     inner: &mut ReadCacheInner,
+     prefix: &[u8],
+     batch_size: usize,
++    budget: &mut ReclaimBudget,
+     removed: &mut Vec<RemovedResident>,
+ ) -> bool {
+     let Some(members) = inner.p2.pos.get(prefix).cloned() else {
+@@ -1130,7 +1197,23 @@
+     if !members.iter().all(|k| inner.cache.is_cache_owned_only(k)) {
+         return false;
+     }
++    let n = members.len().min(batch_size - removed.len());
++    let member_bytes = |key: &BlockKey| inner.cache.peek(key).map_or(0, |b| b.memory_footprint());
++    let position_bytes = members.iter().take(n).map(member_bytes).sum::<u64>();
++    if budget.bytes > 0 && position_bytes > budget.limit.saturating_sub(budget.bytes) {
++        budget.stopped = true;
++        return false;
++    }
+     for key in members.into_iter().take(batch_size - removed.len()) {
++        if !budget.take(
++            inner
++                .cache
++                .peek(&key)
++                .expect("resident member")
++                .memory_footprint(),
++        ) {
++            break;
++        }
+         if let Some(r) = remove_key_direct(inner, &key) {
+             removed.push(r);
+         }
+@@ -1142,20 +1225,21 @@
+     inner: &mut ReadCacheInner,
+     batch_size: usize,
+     force: bool,
++    budget: &mut ReclaimBudget,
+     removed: &mut Vec<RemovedResident>,
+ ) {
+-    let selection = if inner.p2.replay_random { Pool1EvictPolicy::Random } else { inner.p2.sec_policy };
+-    match selection {
++    match inner.p2.sec_policy {
+         Pool1EvictPolicy::Random => {
+             let mut misses = 0;
+-            while removed.len() < batch_size
++            while !budget.stopped
++                && removed.len() < batch_size
+                 && misses < P2_DRAWS_PER_PASS
+                 && (force || p2_pool1_over(inner))
+             {
+                 let Some(prefix) = inner.p2.draw_random() else {
+                     break;
+                 };
+-                if !p2_take_prefix(inner, &prefix, batch_size, removed) {
++                if !p2_take_prefix(inner, &prefix, batch_size, budget, removed) {
+                     misses += 1;
+                 }
+             }
+@@ -1163,13 +1247,19 @@
+         Pool1EvictPolicy::Lru => {
+             let candidates = inner.p2.sec_lru.len();
+             for _ in 0..candidates {
+-                if removed.len() >= batch_size || (!force && !p2_pool1_over(inner)) {
++                if budget.stopped
++                    || removed.len() >= batch_size
++                    || (!force && !p2_pool1_over(inner))
++                {
+                     break;
+                 }
+-                let Some(prefix) = inner.p2.sec_lru.iter().next().map(|(key, _)| key.clone()) else {
++                let Some(prefix) = inner.p2.sec_lru.iter().next().map(|(key, _)| key.clone())
++                else {
+                     break;
+                 };
+-                if !p2_take_prefix(inner, &prefix, batch_size, removed) && inner.p2.pos.contains_key(&prefix) {
++                if !p2_take_prefix(inner, &prefix, batch_size, budget, removed)
++                    && inner.p2.pos.contains_key(&prefix)
++                {
+                     inner.p2.sec_lru.insert(prefix, Instant::now());
+                 }
+             }
+@@ -1182,11 +1272,13 @@
+     class: ResidentClass,
+     batch_size: usize,
+     respect_quota: bool,
++    budget: &mut ReclaimBudget,
+     removed: &mut Vec<RemovedResident>,
+ ) {
+     let candidates = class_lru(inner, class).len();
+     for _ in 0..candidates {
+-        if removed.len() >= batch_size || (respect_quota && p2_pool1_over(inner)) {
++        if budget.stopped || removed.len() >= batch_size || (respect_quota && p2_pool1_over(inner))
++        {
+             break;
+         }
+         let Some(key) = class_lru(inner, class)
+@@ -1201,6 +1293,13 @@
+             continue;
+         }
+         if inner.cache.is_cache_owned_only(&key) {
++            let bytes = class_lru(inner, class)
++                .peek(&key)
++                .expect("resident key")
++                .bytes;
++            if !budget.take(bytes) {
++                break;
++            }
+             let block = remove_lru(inner, class)
+                 .expect("cache-owned LRU candidate must remain resident while locked");
+             removed.push(block);
+@@ -1358,6 +1457,18 @@
+     use std::time::Duration;
+ 
+     use super::*;
++
++    #[test]
++    fn byte_budget_stops_before_overflow_and_allows_one_oversized_object() {
++        let mut batch = ReclaimBudget::new(100);
++        assert!(batch.take(60));
++        assert!(!batch.take(50));
++        assert!(!batch.take(10));
++        assert_eq!(batch.bytes, 60);
++        let mut batch = ReclaimBudget::new(100);
++        assert!(batch.take(101));
++        assert!(!batch.take(1));
++    }
+ 
+     fn make_cache() -> ReadCache {
+         ReadCache::new(1 << 20, false, None)
+@@ -1935,7 +2046,7 @@
+     }
+ 
+     #[tokio::test]
+-    async fn elastic_pools_reclaim_old_checkpoint_positions_then_full_pages() {
++    async fn byte_bounded_checkpoint_pool_draws_positions_and_keeps_full_lru() {
+         use crate::block::{RawBlock, Segment};
+         use crate::storage::{StorageConfig, StorageEngine};
+         use std::num::NonZeroU64;
+@@ -2003,16 +2114,22 @@
+             window_tokens: 0,
+         }]);
+ 
+-        // Refreshing the full prefix leaves the earlier checkpoint as the oldest candidate.
+-        let first = cache.remove_lru_batch(1);
+-        assert_eq!(first.len(), 1);
+-        assert_eq!(first[0].0.hash, vec![1]);
+-        let next = cache.remove_lru_batch(3);
+-        assert_eq!(next.len(), 3);
+-        assert!(next.iter().all(|(key, _)| key.namespace.starts_with("ck")));
+-        assert_eq!(next[0].0.hash, vec![1]);
+-        assert_eq!(next[1].0.hash, vec![2]);
+-        assert_eq!(next[2].0.hash, vec![2]);
++        // With the fixed seed the first draw selects the more recent position.
++        // The remaining 50 bytes cannot accommodate another complete position.
++        let first = cache.remove_lru_batch_bounded(512, 250);
++        assert_eq!(first.len(), 2);
++        assert!(
++            first
++                .iter()
++                .all(|(key, _)| key.namespace.starts_with("ck") && key.hash == [2])
++        );
++        let second = cache.remove_lru_batch_bounded(512, 250);
++        assert_eq!(second.len(), 2);
++        assert!(
++            second
++                .iter()
++                .all(|(key, _)| key.namespace.starts_with("ck") && key.hash == [1])
++        );
+         assert_eq!(cache.remove_lru_batch(1)[0].0, f(2));
+     }
+ 

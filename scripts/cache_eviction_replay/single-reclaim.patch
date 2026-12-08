@@ -1,0 +1,121 @@
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -311,21 +311,40 @@
+     }
+ 
+     pub(super) fn remove_lru_batch(&self, batch_size: usize) -> Vec<(BlockKey, Arc<SealedBlock>)> {
++        self.remove_lru_batch_bounded(batch_size, u64::MAX)
++    }
++
++    pub(super) fn remove_lru_batch_bounded(
++        &self,
++        batch_size: usize,
++        max_bytes: u64,
++    ) -> Vec<(BlockKey, Arc<SealedBlock>)> {
+         let removed = {
+             let mut inner = self.inner.lock();
+             let mut removed = Vec::with_capacity(batch_size);
++            let mut budget = ReclaimBudget::new(max_bytes);
+             remove_lru_batch_from_class(
+                 &mut inner,
+                 ResidentClass::Reclaimable,
+                 batch_size,
++                &mut budget,
+                 &mut removed,
+             );
+-            if removed.len() < batch_size {
++            if !budget.stopped && removed.len() < batch_size {
+                 remove_lru_batch_from_class(
+                     &mut inner,
+                     ResidentClass::Retained,
+                     batch_size,
++                    &mut budget,
+                     &mut removed,
++                );
++            }
++            if std::env::var_os("REPLAY_AUDIT_RECLAIM").is_some() {
++                eprintln!(
++                    "RECLAIM_BYTES {} {} {}",
++                    removed.len(),
++                    budget.bytes,
++                    max_bytes
+                 );
+             }
+             inner.pressured |= !removed.is_empty();
+@@ -1162,15 +1181,42 @@
+     }
+ }
+ 
++struct ReclaimBudget {
++    limit: u64,
++    bytes: u64,
++    stopped: bool,
++}
++
++impl ReclaimBudget {
++    fn new(limit: u64) -> Self {
++        Self {
++            limit,
++            bytes: 0,
++            stopped: false,
++        }
++    }
++
++    fn take(&mut self, bytes: u64) -> bool {
++        if self.stopped || (self.bytes != 0 && bytes > self.limit.saturating_sub(self.bytes)) {
++            self.stopped = true;
++            return false;
++        }
++        self.bytes = self.bytes.saturating_add(bytes);
++        self.stopped = self.bytes >= self.limit;
++        true
++    }
++}
++
+ fn remove_lru_batch_from_class(
+     inner: &mut ReadCacheInner,
+     class: ResidentClass,
+     batch_size: usize,
++    budget: &mut ReclaimBudget,
+     removed: &mut Vec<RemovedResident>,
+ ) {
+     let candidates = class_lru(inner, class).len();
+     for _ in 0..candidates {
+-        if removed.len() == batch_size {
++        if budget.stopped || removed.len() == batch_size {
+             break;
+         }
+ 
+@@ -1182,6 +1228,13 @@
+             break;
+         };
+         if inner.cache.is_cache_owned_only(&key) {
++            let bytes = class_lru(inner, class)
++                .peek(&key)
++                .expect("resident key")
++                .bytes;
++            if !budget.take(bytes) {
++                break;
++            }
+             let block = remove_lru(inner, class)
+                 .expect("cache-owned LRU candidate must remain resident while locked");
+             removed.push(block);
+@@ -1220,6 +1273,18 @@
+     use std::time::Duration;
+ 
+     use super::*;
++
++    #[test]
++    fn byte_budget_stops_before_overflow_and_allows_one_oversized_object() {
++        let mut batch = ReclaimBudget::new(100);
++        assert!(batch.take(60));
++        assert!(!batch.take(50));
++        assert!(!batch.take(10));
++        assert_eq!(batch.bytes, 60);
++        let mut batch = ReclaimBudget::new(100);
++        assert!(batch.take(101));
++        assert!(!batch.take(1));
++    }
+ 
+     fn make_cache() -> ReadCache {
+         ReadCache::new(1 << 20, false, None)

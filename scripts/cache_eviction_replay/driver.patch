@@ -1,0 +1,64 @@
+--- a/ordered_scheduler.py
++++ b/ordered_scheduler.py
+@@ -1,4 +1,7 @@
+ """Consume ordered terminal responses from the real equal-page hybrid probe RPC."""
++
++import json
++import time
+ 
+ from pegaflow.connector_v2 import scheduler, semantics
+ 
+@@ -29,7 +32,9 @@
+             batch.probes.add(instance_id=self._instance_id, namespaces=self.transport.namespaces,
+                              query_ids=[rec.query_ids.get(i, "") if rec else "" for i in range(4)],
+                              prefixes=req.block_hashes[local // self.page:stop])
++        start_ns = time.time_ns()
+         results = self.transport.series_call(batch, timeout=60).results
++        end_ns = time.time_ns()
+         if not 0 < len(results) <= len(requests) or (
+                 len(results) < len(requests) and results[-1].released_miss):
+             raise RuntimeError("invalid number of ordered replies")
+@@ -37,6 +42,14 @@
+             if i + 1 < len(results) and not reply.released_miss:
+                 raise RuntimeError("ordered probe executed past a hit")
+             req, local = requests[i]
++            if getattr(self, "query_audit", None) is not None:
++                first, *states = reply.answers
++                record = dict(rid=req.request_id, begin=start_ns, end=end_ns, local=local // self.page,
++                              mla=first.response.ready.num_hit_blocks, lease=first.response.ready.lease.hex(),
++                              found=[list(s.response.ready.hit_positions) for s in states],
++                              remote=[list(s.remote_member_positions) for s in states])
++                self.query_audit.write(json.dumps(record, separators=(",", ":")) + "\n")
++                self.query_audit.flush()
+             self.pending[req.request_id] = local, reply, any(a.waited for a in reply.answers)
+         self.series += 1
+         self.executed += len(results)
+@@ -99,6 +112,8 @@
+             local_states = [g.difference(a.remote_member_positions) for g, a in zip(groups, answers[1:])]
+             local_common = set.intersection(*local_states)
+             ram_pages = 1 + max((pos for pos in local_common if pos < local_mla), default=-1)
++            if getattr(reply, "local_restore_pages_plus_one", 0):
++                ram_pages = min(reply.local_restore_pages_plus_one - 1, (resume - local) // self.page)
+             self.origins[req.request_id] = (leases[0], local, resume, ram_pages)
+         gpu = frozenset(range(start))
+         present = [frozenset(range(top)), *(gpu.union(start + pos for pos in group) for group in groups)]
+--- a/sim_conn.py
++++ b/sim_conn.py
+@@ -756,6 +756,8 @@
+             from ordered_scheduler import OrderedProbeScheduler
+             rpc = Rpc(srv.cli, a.policy == "stride", srv.probe)
+             conn = OrderedProbeScheduler(layout, rpc, a.instance, eviction_alpha=a.alpha)
++            if os.getenv("REPLAY_TRACK_KDA"):
++                conn.query_audit = open(Path(a.server_logs) / f"probes-{node}.jsonl", "w")
+             gpu = NativeGpu(a.gpu, layout, BT, max(r["prompt"] for r in reqs), a.chunk, bool(profile))
+             conn.bind_pins(gpu.pin, gpu.pool.free_blocks)
+             first_saved_ck = {}
+@@ -901,6 +903,8 @@
+                         ):
+                             raise RuntimeError("tier attribution does not match consumed lease")
+                         tier = {"ram_pages": ram}
++                        if os.getenv("REPLAY_TRACK_KDA"):
++                            tier["consumed_lease"] = lease.hex()
+                     dump_node.append(dict(n=n, si=r["si"], sid=r["sid"],
+                                           j=r["j"], node=node, prompt=L,
+                                           lb=lb, rb=rb, full=full_hit_blocks, top=top, t=now, **tier))

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# From the regular replay directory with the optional query-to-consumed-lease tracing enabled.
+set -euo pipefail
+policy=${1:?base, single, split}
+trace=${2:?kimi or agentx}
+gb=${3:?decimal GB/P}
+arm=${4:?old, bytes, demand, both}
+export REPLAY_PORT_SLOT=${5:?port slot}
+rep=${6:-1}
+case $rep in
+    1) unset REPLAY_CHECKPOINT_SEED ;;
+    2) export REPLAY_CHECKPOINT_SEED=94736821 ;;
+    *) echo "expected repeat 1 or 2" >&2; exit 2 ;;
+esac
+study=../policy-study/byte-demand
+export REPLAY_TRACK_KDA=1 REPLAY_AUDIT_RECLAIM=1 REPLAY_BLOCKWISE_ALLOC=0
+unset REPLAY_512_CONTROL REPLAY_ALL_CHECKPOINTS REPLAY_CAUSE_ALPHA REPLAY_SPLIT_SKIP_TIP
+case $arm in
+    old) export REPLAY_512_CONTROL=1 REPLAY_ALL_CHECKPOINTS=1 ;;
+    bytes) export REPLAY_ALL_CHECKPOINTS=1 ;;
+    demand) export REPLAY_512_CONTROL=1 ;;
+    both) ;;
+    *) exit 2 ;;
+esac
+case $trace in
+    kimi) export REPLAY_LIMIT=10014 ;;
+    agentx) export REPLAY_LIMIT=3956 K3_INPUT_DIR=../../agentx-k3/inputs K3_DRIVE_DIR=../../agentx-k3/inputs ;;
+    *) exit 2 ;;
+esac
+case $policy in
+    base) variant=base; export REPLAY_BIN_DIR=$study/verified/single ;;
+    single) variant=stride; export REPLAY_BIN_DIR=$study/verified/single ;;
+    split) variant=adaptive; export REPLAY_BIN_DIR=$study/verified/split ;;
+    *) exit 2 ;;
+esac
+out=$study/runs/$trace-$policy-$arm-$rep
+bash capacity_sweep.sh "$out" "$variant" "${gb}GB"

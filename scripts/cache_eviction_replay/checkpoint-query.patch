@@ -1,0 +1,268 @@
+--- a/pegaflow-core/src/objects.rs
++++ b/pegaflow-core/src/objects.rs
+@@ -724,6 +724,22 @@
+              namespaces={namespace_count} regions={region_count} numa={numa} mode={transfer_mode:?}"
+         );
+         Ok(())
++    }
++
++    /// Local and backing-tier availability without transferring checkpoint payloads.
++    pub async fn locate_checkpoint_members(
++        &self,
++        instance: &str,
++        namespace: &[u8; 32],
++        prefixes: &[Vec<u8>],
++    ) -> Result<(Vec<bool>, Vec<bool>), EngineError> {
++        self.objects.shape(instance, namespace)?;
++        let ns = hex(namespace);
++        let keys = prefixes
++            .iter()
++            .map(|p| BlockKey::new(ns.clone(), p.clone()))
++            .collect::<Vec<_>>();
++        Ok(self.storage.locate_members(&keys).await)
+     }
+ 
+     /// Answer a query over `keys` of one namespace of `instance_id`.
+--- a/pegaflow-core/src/storage/mod.rs
++++ b/pegaflow-core/src/storage/mod.rs
+@@ -461,6 +461,20 @@
+         self.read_cache.get_blocks_aligned(keys)
+     }
+ 
++    pub(crate) async fn locate_members(&self, keys: &[BlockKey]) -> (Vec<bool>, Vec<bool>) {
++        let local = self.read_cache.contains_keys(keys);
++        let mut available = local.clone();
++        if let Some(ssd) = &self.ssd_store {
++            for (bit, on_ssd) in available.iter_mut().zip(ssd.contains_keys(keys.iter())) {
++                *bit |= on_ssd;
++            }
++        }
++        self.prefetch
++            .locate_remote_members(keys, &mut available)
++            .await;
++        (local, available)
++    }
++
+     /// Resident blocks of `keys`, position-aligned, without touching the LRU.
+     pub(crate) fn peek_blocks(&self, keys: &[BlockKey]) -> Vec<Option<Arc<SealedBlock>>> {
+         self.read_cache.peek_blocks(keys)
+@@ -587,7 +601,17 @@
+         while largest_free < required_bytes {
+             let used_before = self.allocator.usage().0;
+ 
+-            let evicted = self.read_cache.remove_lru_batch(RECLAIM_BATCH_SIZE);
++            let evicted = if std::env::var_os("REPLAY_512_CONTROL").is_some() {
++                self.read_cache.remove_lru_batch(RECLAIM_BATCH_SIZE)
++            } else {
++                let divisor = std::env::var("PEGAFLOW_REPLAY_BYTE_DIVISOR")
++                    .ok()
++                    .and_then(|s| s.parse::<u64>().ok())
++                    .unwrap_or(1)
++                    .max(1);
++                self.read_cache
++                    .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, (4_u64 << 30) / divisor)
++            };
+ 
+             if evicted.is_empty() {
+                 break;
+--- a/pegaflow-core/src/storage/prefetch.rs
++++ b/pegaflow-core/src/storage/prefetch.rs
+@@ -279,6 +279,27 @@
+             metaserver_client,
+             max_prefetch_blocks,
+         }
++    }
++
++    pub(super) async fn locate_remote_members(&self, keys: &[BlockKey], available: &mut [bool]) {
++        #[cfg(feature = "rdma")]
++        if let (Some(rdma), Some(first)) = (&self.rdma_fetch, keys.first()) {
++            let missing: Vec<_> = (0..keys.len()).filter(|&i| !available[i]).collect();
++            if missing.is_empty() {
++                return;
++            }
++            let hashes = missing
++                .iter()
++                .map(|&i| keys[i].hash.clone())
++                .collect::<Vec<_>>();
++            if let Some((positions, _)) = rdma.0.query_members(&first.namespace, &hashes).await {
++                for index in positions {
++                    available[missing[index]] = true;
++                }
++            }
++        }
++        #[cfg(not(feature = "rdma"))]
++        let _ = (keys, available);
+     }
+ 
+     /// Start fetching the `keys` of one namespace for `id`, peers first and
+--- a/pegaflow-proto/proto/engine.proto
++++ b/pegaflow-proto/proto/engine.proto
+@@ -473,6 +473,7 @@
+ message ReplayAnswers {
+   repeated ReplayAnswer answers = 1;
+   bool released_miss = 2;
++  uint32 local_restore_pages_plus_one = 3;
+ }
+ message ReplayProbes { repeated ReplayProbe probes = 1; }
+ message ReplayResults { repeated ReplayAnswers results = 1; }
+--- a/pegaflow-server/src/service.rs
++++ b/pegaflow-server/src/service.rs
+@@ -118,20 +118,64 @@
+                 "expected one full and three checkpoint namespaces",
+             ));
+         }
+-        let query = |req, wait| pegaflow_core::REPLAY_QUERY_ORIGIN.scope(Default::default(), async move {
+-            let response = self.query_object_impl(Request::new(req), wait).await?.into_inner();
+-            let origin = pegaflow_core::REPLAY_QUERY_ORIGIN.with(|o| o.take());
+-            Ok::<_, Status>((response, origin))
+-        });
+-        let mut answers = Vec::with_capacity(4);
++        let query = |req, wait| {
++            pegaflow_core::REPLAY_QUERY_ORIGIN.scope(Default::default(), async move {
++                let response = self
++                    .query_object_impl(Request::new(req), wait)
++                    .await?
++                    .into_inner();
++                let origin = pegaflow_core::REPLAY_QUERY_ORIGIN.with(|o| o.take());
++                Ok::<_, Status>((response, origin))
++            })
++        };
++        let mut answers: Vec<ReplayAnswer> = Vec::with_capacity(4);
+         let mut count = batch.prefixes.len();
+-        for groups in [&[0usize][..], &[1usize, 2, 3][..]] {
++        let selective = std::env::var_os("REPLAY_ALL_CHECKPOINTS").is_none();
++        let mut local_restore_pages_plus_one = 0;
++        let mut candidates = Vec::new();
++        let mut retry = false;
++        let mut waited_any = [false; 4];
++        loop {
++            let full = answers.is_empty();
++            let groups: &[usize] = if full { &[0] } else { &[1, 2, 3] };
+             if count == 0 {
+                 break;
+             }
++            if selective && !full && !retry {
++                let locate = |i: usize| {
++                    let ns: &[u8; 32] = batch.namespaces[i]
++                        .as_slice()
++                        .try_into()
++                        .map_err(|_| Status::invalid_argument("invalid namespace"))?;
++                    Ok::<_, Status>(self.engine.locate_checkpoint_members(
++                        &batch.instance_id,
++                        ns,
++                        &batch.prefixes[..count],
++                    ))
++                };
++                let (a, b, c) = tokio::try_join!(locate(1)?, locate(2)?, locate(3)?)
++                    .map_err(Self::map_engine_error)?;
++                let local_mla = answers[0].local_prefix_blocks as usize;
++                local_restore_pages_plus_one = 1
++                    + (0..local_mla)
++                        .rev()
++                        .find(|&p| a.0[p] && b.0[p] && c.0[p])
++                        .map_or(0, |p| p as u32 + 1);
++                candidates = (0..count).filter(|&p| a.1[p] && b.1[p] && c.1[p]).collect();
++            }
++            let selected = if selective && !full {
++                candidates.pop()
++            } else {
++                None
++            };
++            let range = if full || !selective {
++                0..count
++            } else {
++                selected.map_or(0..0, |p| p..p + 1)
++            };
+             let mut asks = Vec::with_capacity(groups.len());
+             for &i in groups {
+-                let keys = batch.prefixes[..count]
++                let keys = batch.prefixes[range.clone()]
+                     .iter()
+                     .map(|key| crate::proto::engine::ObjectKey {
+                         namespace: batch.namespaces[i].clone(),
+@@ -142,12 +186,16 @@
+                     instance_id: batch.instance_id.clone(),
+                     keys,
+                     prefix_search: i == 0,
+-                    query_id: batch.query_ids[i].clone(),
++                    query_id: if retry {
++                        String::new()
++                    } else {
++                        batch.query_ids[i].clone()
++                    },
+                 };
+                 let (answer, origin) = query(req.clone(), false).await?;
+                 asks.push((req, answer, origin));
+             }
+-            for (mut req, mut answer, mut origin) in asks {
++            for (&group, (mut req, mut answer, mut origin)) in groups.iter().zip(asks) {
+                 let waited = matches!(
+                     answer.outcome,
+                     Some(query_object_response::Outcome::Loading(_))
+@@ -156,8 +204,17 @@
+                     req.query_id.clone_from(&answer.query_id);
+                     (answer, origin) = query(req, true).await?;
+                 }
+-                match &answer.outcome {
++                waited_any[group] |= waited;
++                match &mut answer.outcome {
+                     Some(query_object_response::Outcome::Ready(ready)) => {
++                        if let Some(p) = selected {
++                            for position in &mut ready.hit_positions {
++                                *position += p as u32;
++                            }
++                            for position in &mut origin.remote_positions {
++                                *position += p as u32;
++                            }
++                        }
+                         if groups.len() == 1 {
+                             count = usize::try_from(ready.num_hit_blocks)
+                                 .map_err(|_| Status::internal("invalid prefix length"))?;
+@@ -174,13 +231,43 @@
+                 }
+                 answers.push(ReplayAnswer {
+                     response: Some(answer),
+-                    waited,
+-                    local_prefix_blocks: if groups.len() == 1 { origin.local_prefix.ok_or_else(|| Status::internal("missing prefix origin"))? } else { 0 },
++                    waited: waited_any[group],
++                    local_prefix_blocks: if groups.len() == 1 {
++                        origin
++                            .local_prefix
++                            .ok_or_else(|| Status::internal("missing prefix origin"))?
++                    } else {
++                        0
++                    },
+                     remote_member_positions: origin.remote_positions,
+                 });
+             }
+-        }
+-        Ok(Response::new(ReplayAnswers { answers, released_miss: false }))
++            if full {
++                continue;
++            }
++            if selected.is_none() || candidates.is_empty() || answers[1..].iter().all(|part| {
++                matches!(part.response.as_ref().and_then(|r| r.outcome.as_ref()),
++                    Some(query_object_response::Outcome::Ready(ready)) if !ready.hit_positions.is_empty())
++            }) { break; }
++            // Ownership can change between discovery and leasing. Retry the next joint candidate.
++            for part in answers.drain(1..) {
++                if let Some(query_object_response::Outcome::Ready(ready)) =
++                    part.response.and_then(|r| r.outcome)
++                    && !ready.lease.is_empty()
++                {
++                    let id = QueryLeaseId::from_bytes(&ready.lease).map_err(Status::internal)?;
++                    if !self.engine.release_query_lease(&id) {
++                        return Err(Status::failed_precondition("checkpoint lease expired"));
++                    }
++                }
++            }
++            retry = true;
++        }
++        Ok(Response::new(ReplayAnswers {
++            answers,
++            released_miss: false,
++            local_restore_pages_plus_one,
++        }))
+     }
+ 
+     async fn save(
