@@ -106,27 +106,40 @@ def native_groups(profile, target, draft):
     return groups
 
 
-def connector_profile(profile, directory):
-    from pegaflow.connector_v2.layout import Parallel, build_layout
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+def runtime_config(profile, directory):
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     groups = native_groups(
         profile,
         json.loads((directory / "config.json").read_text()),
         json.loads((directory / "dspark-config.json").read_text()),
     )
-    config = KVCacheConfig(
-        num_blocks=profile["gpu_blocks"],
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-        hash_block_size=profile["prefix_match_unit"],
-        kv_cache_layout=profile["kv_cache_layout"],
+    cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+            num_gpu_blocks_override=profile["gpu_blocks"],
+            prefix_cache_retention_interval=0,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    plan = build_layout(
-        config,
-        Parallel(tp_size=profile["tp"], dcp_size=profile["dcp"]),
-        {"model": profile["model"]},
-    )
+    config = get_kv_cache_config_from_groups(cfg, groups, 0)
+    config.hash_block_size = profile["prefix_match_unit"]
+    config.kv_cache_layout = profile["kv_cache_layout"]
+    return config
+
+
+def connector_profile(profile, directory):
+    from pegaflow.connector_v2.layout import Parallel, build_layout
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+    config = runtime_config(profile, directory)
+    parallel = Parallel(tp_size=profile["tp"], dcp_size=profile["dcp"])
+    ident = {"model": profile["model"]}
+    plan = build_layout(config, parallel, ident)
+    native_config = generate_scheduler_kv_cache_config([config])
+    if build_layout(native_config, parallel, ident) != plan:
+        raise ValueError("Worker and scheduler disagree on namespace registration")
     return {
         **profile,
         "block_tokens": profile["prefix_match_unit"],
@@ -144,7 +157,7 @@ def connector_profile(profile, directory):
             )
             for ns in plan.namespaces
         ],
-    }
+    }, native_config
 
 
 def main():

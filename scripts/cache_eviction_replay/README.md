@@ -1,14 +1,21 @@
 # Kimi hybrid-cache capacity replay
 
-New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The replay host and the serving build have different vLLM versions. On the deployed PegaFlow connector, registration of group 3 fails because MLA and indexer pages in the same group have different sizes. Until registration and multi-span restores work end to end, the Pro capacity sweep has no measured scores.
+New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The replay host and the serving build have different vLLM versions. Connector V2 gathers the 48 physical MLA/indexer spans into one registered slot per saving rank. The policy replay uses the standard five-group query planner, real peer fetches and a byte-exact 1/512 scale for host capacity and objects. GPU copy timing is modeled.
 
-Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Copy `k31_layout.py`, `k31-prefill.json`, the pinned target's official `config.json` and the draft's `dspark-config.json` into `../research/k31-profile`. The layout verifier runs on the replay vLLM installation. Source data preparation runs on the archive host, using the official target tokenizer and vision processor.
+Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Copy `pro_scheduler.py` into the replay directory. Copy `k31_layout.py`, `k31-prefill.json`, the pinned target's official `config.json` and the draft's `dspark-config.json` into `../research/k31-profile`. The layout verifier runs on the replay vLLM installation. Source data preparation runs on the archive host, using the official target tokenizer and vision processor.
 
 ```bash
 python k31_layout.py config.json dspark-config.json
 python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR ../kimi-pro-text-inputs --text-only --workers 32
+# From the replay root, build with the connector source from this checkout.
+bash "$code/build-pro.sh"
+cd replay
 bash "$code/run.sh" base kimi 125 old 130
+bash "$code/run.sh" base kimi 125 bytes 131
+bash "$code/run.sh" single kimi 125 bytes 132
 ```
+
+For the joint-boundary checkpoint experiment, build with `bash "$code/build-pro.sh" "$PWD/policy-study/k31-grid" grid`. Set `K31_BIN_DIR` to the resulting absolute `bin` directory for a single-pool run. Both Pro arms use the production checkpoint query planner. The baseline uses LRU and a 512-object reclaim batch. The bytes control changes reclaim. All arms use independently allocated objects. Historical K3-only demand-query treatments use the legacy layout.
 
 Place `k31-prefill.json` beside both Python tools. The Kimi policy run defaults to the text-only input. A request is eligible when its entire supplied message history contains only text. The exporter preserves its original session and turn IDs, arrival time and completion time. The short run selects arrivals before second 900 of the original capture. Score arrivals from second 180. Both warm-up and scoring use only the selected requests.
 

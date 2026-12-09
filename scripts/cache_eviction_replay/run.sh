@@ -65,6 +65,14 @@ if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
     export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
     runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS"
 else
+    if [[ $policy == split || $arm == demand || $arm == both ]]; then
+        echo "Pro uses the standard five-group V2 query; choose base/single and old/bytes." >&2
+        exit 2
+    fi
+    # Pro records tier origins on the consumed V2 lease directly.
+    unset REPLAY_TRACK_KDA
+    export REPLAY_BIN_DIR=${K31_BIN_DIR:-../policy-study/k31-pro/bin}
+    export REPLAY_CONNECTOR_DIR=${K31_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
     runs="runs-k31-pro"
 fi
 export REPLAY_GPU_PREFIX_READ=${REPLAY_GPU_PREFIX_READ:-1}

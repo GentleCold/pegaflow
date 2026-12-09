@@ -1,0 +1,36 @@
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -459,6 +459,7 @@
+             &drop_ckpt_asc,
+             window_groups,
+             &drop_win_blocks,
++            if keep_step_tokens > 0 { step } else { 0 },
+         );
+         let mut total_demoted = 0usize;
+         for chunk in demote_items.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+@@ -1116,6 +1117,7 @@
+     drop_ckpt_asc: &[usize],
+     window_groups: &'a [PrefixBlockGroup],
+     drop_win_blocks: &[Vec<usize>],
++    recovery_step: usize,
+ ) -> Vec<(usize, &'a BlockKey)> {
+     let mut items = Vec::new();
+     for &t in drop_ckpt_asc {
+@@ -1123,6 +1125,17 @@
+             items.push((t, &cg.keys[t / cg.block_tokens - 1]));
+         }
+     }
++    // A finite checkpoint can only resume at a boundary shared by every group.
++    for cg in checkpoint_groups {
++        if recovery_step > cg.block_tokens {
++            for (i, key) in cg.keys.iter().enumerate() {
++                let end = (i + 1) * cg.block_tokens;
++                if !end.is_multiple_of(recovery_step) {
++                    items.push((end, key));
++                }
++            }
++        }
++    }
+     for (wg, blocks) in window_groups.iter().zip(drop_win_blocks) {
+         for &b in blocks {
+             items.push(((b + 1).saturating_mul(wg.block_tokens), &wg.keys[b]));

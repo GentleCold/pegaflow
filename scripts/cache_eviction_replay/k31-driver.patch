@@ -1,14 +1,101 @@
 --- a/sim_conn.py
 +++ b/sim_conn.py
-@@ -637,13 +637,22 @@
+@@ -37,14 +37,15 @@
+ HB = BT // 64
+ OBJ = 20 * 2**20
+ GROUPS = (1, 2, 3)
++OBJECT_BITS = 2
+ 
+ 
+ def o0(k):
+-    return k << 2
++    return k << OBJECT_BITS
+ 
+ 
+ def ock(k, group):
+-    return (k << 2) | group
++    return (k << OBJECT_BITS) | group
+ 
+ NS = [bytes([0x40 + g]) * 32 for g in range(1 + len(GROUPS))]
+ LAYERS = int(os.environ.get("SIM_REAL_LAYERS", "8"))
+@@ -136,6 +137,11 @@
+             "/pegaflow.ReplayRanks/Load",
+             request_serializer=self.batch_type.SerializeToString,
+             response_deserializer=message_type("ReplayRankCounts").FromString)
++        if OBJECT_BITS == 3:
++            self.local_members = channel.unary_unary(
++                "/pegaflow.ReplayRanks/LocalMembers",
++                request_serializer=self.batch_type.SerializeToString,
++                response_deserializer=message_type("ReplayLocalMembers").FromString)
+         self.probe = HybridProbe(channel, message_type)
+         self.connected_peers = []
+         self.rank_clients = [EngineRpcClient(f"http://{endpoint}") for _ in range(tp)]
+@@ -143,8 +149,9 @@
+         self.layout = layout
+         self.tp = tp
+         self.slices = [int(ns.page_bytes * scale) for ns in layout.namespaces]
+-        if any(size < 512 or size % 512 for size in self.slices):
+-            raise ValueError("every scaled layer/rank slot must be an exact 512-byte multiple")
++        unit = 1 if OBJECT_BITS == 3 else 512
++        if any(size < unit or size % unit or size != ns.page_bytes * scale for size, ns in zip(self.slices, layout.namespaces)):
++            raise ValueError(f"scaled layer/rank slot must be a multiple of {unit} bytes")
+         self.spans = [b"".join(struct.pack("<QQ", layer * size, size) for layer in range(len(ns.layers)))
+                       for ns, size in zip(layout.namespaces, self.slices, strict=True)]
+         self.region_bytes = max(size * len(ns.layers) for ns, size in zip(layout.namespaces, self.slices))
+@@ -168,7 +175,7 @@
+         unconfirmed = set()
+         for i in range(0, len(objs), SAVE_BATCH):
+             part = objs[i:i + SAVE_BATCH]
+-            entries = [(o & 3, ((NS[o & 3], pfx(o >> 2)), 0, self.spans[o & 3])) for o in part]
++            entries = [(o & ((1 << OBJECT_BITS) - 1), ((NS[o & ((1 << OBJECT_BITS) - 1)], pfx(o >> OBJECT_BITS)), 0, self.spans[o & ((1 << OBJECT_BITS) - 1)])) for o in part]
+             futures = []
+             for rank, client in enumerate(self.rank_clients):
+                 writes = []
+@@ -185,7 +192,7 @@
+                     if not str(exc).startswith("save_objects rejected: Internal error: storage error: pinned pool exhausted while allocating "):
+                         raise
+                     self.rejected += 1
+-                    unconfirmed.update(o for o in part if self.layout.namespaces[o & 3].roles[rank][1])
++                    unconfirmed.update(o for o in part if self.layout.namespaces[o & ((1 << OBJECT_BITS) - 1)].roles[rank][1])
+         self.saved.update(o for o in objs if o not in unconfirmed)
+         return unconfirmed
+ 
+@@ -475,13 +482,13 @@
+     def keys(self, block_hashes):
+         # NativeGpu supplies one immutable 32-byte digest per full model page
+         # for every group. The scheduler only reads this sequence.
+-        return block_hashes
++        return block_hashes if self.hash_scale == 1 else super().keys(block_hashes)
+ 
+ 
+ def make_layout(tp, profile):
+     if profile:
+         return layout_mod.Layout(tuple(
+-            ReplayNamespace(gid=g["gid"], group=sem.Group(g["kind"], BT), hash_scale=1,
++            ReplayNamespace(gid=g["gid"], group=sem.Group(g["kind"], g.get("block_tokens", BT), g.get("window_tokens", 0)), hash_scale=g.get("hash_scale", 1),
+                               layers=tuple(g["layers"]), namespace=NS[i], page_bytes=g["page_bytes"],
+                               num_groups=g["num_groups"], roles=tuple(tuple(v) for v in g["roles"]))
+             for i, g in enumerate(profile["groups"])))
+@@ -588,7 +595,7 @@
+ 
+ 
+ def run(resources):
+-    global BT, HB
++    global BT, HB, NS, OBJECT_BITS
+     started = time.monotonic()
+     ap = argparse.ArgumentParser()
+     ap.add_argument("work")
+@@ -637,15 +644,34 @@
          ap.error("the trace upper bound requires the full measurement window (--warm 0)")
  
      profile = json.load(open(a.layout)) if a.layout else None
-+    if profile and profile.get("group_block_tokens"):
++    pro = bool(profile and profile.get("group_block_tokens"))
++    native_config = None
++    if pro:
 +        from k31_layout import connector_profile
 +
 +        try:
-+            profile = connector_profile(profile, Path(a.layout).resolve().parent)
++            profile, native_config = connector_profile(profile, Path(a.layout).resolve().parent)
 +        except layout_mod.Unsupported as exc:
 +            ap.error(f'{profile["model"]} connector registration: {exc}')
      if a.tp is None:
@@ -18,16 +105,174 @@
 +    if a.p == 8 and (a.tp != 8 or not profile or profile["model"] not in ("moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro")):
 +        ap.error("8P replay requires a Kimi TP8 layout")
      if profile:
-         if a.tp != profile["tp"] or [g["kind"] for g in profile["groups"]] != [sem.FULL] + [sem.CHECKPOINT]*3:
+-        if a.tp != profile["tp"] or [g["kind"] for g in profile["groups"]] != [sem.FULL] + [sem.CHECKPOINT]*3:
++        kinds = [sem.FULL] + [sem.CHECKPOINT]*3 + ([sem.WINDOW] if pro else [])
++        if a.tp != profile["tp"] or [g["kind"] for g in profile["groups"]] != kinds:
              ap.error("profile and TP or hybrid namespace geometry disagree")
-+        if any(g.get("hash_scale", 1) != 1 for g in profile["groups"]):
++        if not pro and any(g.get("hash_scale", 1) != 1 for g in profile["groups"]):
 +            ap.error("the replay probe requires equal token spans for full pages and checkpoints")
          BT = profile["block_tokens"]
          HB = BT // 64
++    if pro:
++        OBJECT_BITS = 3
++        NS = [bytes([0x40 + i])*32 for i in range(len(kinds))]
++        if a.scale != 1 / 512 or os.environ.get("PEGAFLOW_REPLAY_BYTE_DIVISOR") != "512":
++            ap.error("Pro replay requires the byte-exact 1/512 replay binary and capacity scale")
++        if a.write_reference:
++            ap.error("the historical equal-page oracle cannot score a multi-span layout")
      layout = make_layout(a.tp, profile)
+     full = layout.namespaces[0]
+     object_bytes = full.page_bytes * len(full.layers) * full.num_groups
+@@ -804,10 +830,14 @@
+             srv = fleet.connect(i, a.instance, layout, a.scale, schema)
+             from ordered_scheduler import OrderedProbeScheduler
+             rpc = Rpc(srv.cli, a.policy == "stride", srv.probe)
+-            conn = OrderedProbeScheduler(layout, rpc, a.instance, eviction_alpha=a.alpha)
++            if pro:
++                from pro_scheduler import ProScheduler
++                conn = ProScheduler(layout, rpc, a.instance, eviction_alpha=a.alpha, server=srv)
++            else:
++                conn = OrderedProbeScheduler(layout, rpc, a.instance, eviction_alpha=a.alpha)
+             if os.getenv("REPLAY_TRACK_KDA"):
+                 conn.query_audit = open(Path(a.server_logs) / f"probes-{node}.jsonl", "w")
+-            gpu = NativeGpu(a.gpu, layout, BT, max(r["prompt"] for r in reqs), a.chunk, bool(profile))
++            gpu = NativeGpu(a.gpu, layout, BT, max(r["prompt"] for r in reqs), a.chunk, bool(profile), native_config=native_config, profile=profile)
+             conn.bind_pins(gpu.pin, gpu.pool.free_blocks)
+             first_saved_ck = {}
+             native_requests = {}
+@@ -854,6 +884,11 @@
+                     native_requests[n] = gpu.request(rid, L, keys, skip_prefix_read=a.disable_gpu_prefix_read)
+                 gpu_req = native_requests[n]
+                 hit, local_tokens, junction_tokens = gpu.lookup(gpu_req)
++                gpu_local = local_tokens
++                if pro:
++                    if gpu_local % BT:
++                        raise ValueError("GPU hit is not aligned to a trace page")
++                    local_tokens -= local_tokens % profile["scheduler_block_tokens"]
+                 lb, local_junction = local_tokens // BT, junction_tokens // BT
+                 too_short = available < min(BT, L - local_tokens)
+                 previous = prefetch.pop(n, None)
+@@ -862,7 +897,7 @@
+                 # every probe, including when only the attention endpoint moves.
+                 req.shared_prefix_boundary = local_junction * BT
+                 completed = completed_probes.pop(n, None)
+-                reuse = completed is not None and can_reuse_probe(
++                reuse = completed is not None and (not pro or completed[1] > 0) and can_reuse_probe(
+                     completed, lb, conn._reqs[rid].junction, keys, L, offered, absent_mla)
+                 if reuse:
+                     ext_tok, waiting = resume_probe(conn, req, local_tokens, completed[1])
+@@ -891,6 +926,12 @@
+                     del waiting_reqs[n]
+                     heapq.heappush(h, (now + wait, 6, n))
+                     return True
++                if pro and gpu_local > local_tokens:
++                    if local_tokens + ext_tok > gpu_local:
++                        hit = gpu.manager.truncate_computed_blocks(hit, local_tokens)
++                    else:
++                        local_tokens, lb = gpu_local, gpu_local // BT
++                        ext_tok = ext_b = 0
+                 if not ext_b and too_short:
+                     st["budget_reprobes"] += 1
+                     prefetch[n] = req, lb
+@@ -898,7 +939,8 @@
+                 # vLLM gates admission on the whole input fitting, then
+                 # allocates it in chunks. Keep room for chunks already in flight.
+                 pages = (L + BT - 1) // BT
+-                needed = pages + 2 * len(GROUPS)
++                reserved_pages = (L + full.group.block_tokens - 1) // full.group.block_tokens if pro else pages
++                needed = reserved_pages + 2 * len(GROUPS)
+                 future = sum(e["reserved"] + (len(GROUPS) if not e.get("progress") else 0)
+                              for e in pend.values())
+                 used = gpu.active_blocks
+@@ -928,7 +970,7 @@
+                 st["load_wall_seconds"] += time.monotonic() - wall
+                 st["loads"] += objects
+                 pend[n] = dict(rid=rid, gpu_req=gpu_req, progress=rb*BT,
+-                               pages=pages, reserved=pages-rb,
++                               pages=pages, reserved=max(0, reserved_pages - rb * BT // full.group.block_tokens),
+                                local=lb, resume=rb, junction=top, prefill_end=t_end)
+                 if timing and objects and t_end > now:
+                     wait = min(objects * timing["load_seconds_per_object"],
+@@ -945,6 +987,8 @@
+                 origin = conn.origins.pop(rid, None)
+                 if a.dump:
+                     tier = {}
++                    if pro and ext_b and origin is None:
++                        raise RuntimeError("external Pro hit has no tier attribution")
+                     if ext_b and origin is not None:
+                         lease, begin, end, ram = origin
+                         if (begin, end) != (lb * BT, rb * BT) or not any(
+@@ -971,10 +1015,16 @@
+                 if remaining == 0 or available < min(BT, remaining):
+                     return available
+                 end = min(before + available, req.num_tokens)
+-                if end < req.num_tokens:
++                if pro:
++                    count = gpu.chunk_size(req, before, end - before)
++                    if count <= 0:
++                        return available
++                    end = before + count
++                elif end < req.num_tokens:
+                     end = end // BT * BT
+                 stops = (ent["junction"], (req.num_tokens - 1) // BT * BT)
+-                end = min((pos for pos in stops if before < pos < end), default=end)
++                if not pro:
++                    end = min((pos for pos in stops if before < pos < end), default=end)
+                 count = end - before
+                 if not gpu.allocate_step(req, before, count):
+                     st["gpu_admission_deferrals"] += 1
+@@ -982,7 +1032,7 @@
+                 req.num_in_flight_tokens += count
+                 req.num_computed_tokens = end
+                 ent["progress"] = end
+-                ent["reserved"] = ent["pages"] - (end + BT - 1) // BT
++                ent["reserved"] = (req.num_tokens + full.group.block_tokens - 1) // full.group.block_tokens - (end + full.group.block_tokens - 1) // full.group.block_tokens
+                 scheduled.append((n, before, count))
+                 return available - count
+ 
+@@ -1040,14 +1090,14 @@
+                 forward_progress[i] = step + 1
+                 if objs:
+                     for obj in objs:
+-                        if obj & 3 == 0:
+-                            offered[offer_slot(obj >> 2, len(offered))] = 1
++                        if obj & ((1 << OBJECT_BITS) - 1) == 0:
++                            offered[offer_slot(obj >> OBJECT_BITS, len(offered))] = 1
+                     wall = time.monotonic()
+                     unconfirmed = srv.save(a.instance, objs)
+                     st["save_wall_seconds"] += time.monotonic() - wall
+                     if a.dump:
+                         for obj in objs:
+-                            if obj & 3 and obj not in unconfirmed:
++                            if obj & ((1 << OBJECT_BITS) - 1) and obj not in unconfirmed:
+                                 first_saved_ck.setdefault(obj, now)
+                     conn.on_saved_through(step)
+                 for n,before,count in scheduled:
+@@ -1119,7 +1169,7 @@
+             st["rank_saves"] = srv.rank_saves
+             st["lookup_signals"] = rpc.lookup_signals
+             st["refresh_rpcs"] = rpc.refreshes
+-            if a.policy == "stride" and hasattr(conn, "_send_lookup_signal") and rpc.lookup_signals != node_of.count(i):
++            if not pro and a.policy == "stride" and hasattr(conn, "_send_lookup_signal") and rpc.lookup_signals != node_of.count(i):
+                 raise ValueError(f"adaptive lookup feedback missing on P{i}: {rpc.lookup_signals} successful signals")
+             st["connected_peers"] = srv.connected_peers
+             res = dict(st=st, tot=tot, loc=loc, ext=ext,
+@@ -1233,9 +1283,9 @@
+             total_pct=round(100 * (loc + ext) / tot, 2),
+             model=(profile or {}).get("model", "Qwen3.5-4B"), page_tokens=BT,
+             object_bytes=[ns.page_bytes * len(ns.layers) * ns.num_groups for ns in layout.namespaces],
+-            admission_order="fcfs-aligned", window=a.window, batch_probes=True, memoize_gpu=True,
+-            verify_gpu_memo=False, live_budget_misses=False, owner_index=index_stats, ordered_probes=True,
+-            resume_prefetch=True, wait_on_budget_prefetch=False, uniform_resolver=True,
++            admission_order="fcfs-aligned", window=a.window, batch_probes=not pro, memoize_gpu=True,
++            verify_gpu_memo=False, live_budget_misses=False, owner_index=index_stats, ordered_probes=not pro,
++            resume_prefetch=True, wait_on_budget_prefetch=False, uniform_resolver=not pro,
+             defer_budget_reprobe=False, certify_budget_miss=False, batch_loads=True, rank_batch=False,
+             windows=rounds, worker_wakeups=wakeups, startup_seconds=ready-started,
+             replay_seconds=drained-ready, per_node=stats,
 --- a/capacity_sweep.sh
 +++ b/capacity_sweep.sh
-@@ -4,25 +4,45 @@
+@@ -4,25 +4,46 @@
  root=${1:?output root}
  mkdir -p "$root"
  root=$(realpath "$root")
@@ -63,10 +308,11 @@
 +if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
 +    profile_settings=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["gpu_blocks"], p["max_num_batched_tokens"], p["max_num_seqs"])' "$layout")
 +    read -r gpu_blocks chunk max_seqs <<< "$profile_settings"
-+    # All four observed sizes share only 512 bytes. The RDMA harness needs a
-+    # 512-byte multiple per physical layer slot, so no integer divisor fits.
-+    export PEGAFLOW_REPLAY_BYTE_DIVISOR=1
-+    scale=1
++    # The replay-only server uses one physical allocator byte per 512 logical bytes.
++    export PEGAFLOW_REPLAY_BYTE_DIVISOR=512
++    scale=0.001953125
++    export REPLAY_BIN_DIR=${REPLAY_BIN_DIR:-../policy-study/k31-pro/bin}
++    export REPLAY_CONNECTOR_DIR=${REPLAY_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
 +    export PYTHONPATH="$(dirname "$layout")${PYTHONPATH:+:$PYTHONPATH}"
 +fi
  [[ $gpu_blocks =~ ^[1-9][0-9]*$ ]] && (( gpu_blocks >= 2 )) || { echo "invalid GPU block budget: $gpu_blocks" >&2; exit 2; }
@@ -77,7 +323,7 @@
          --timing-profile ../research/timing-profile.json)
  case ${REPLAY_GPU_PREFIX_READ:-1} in
      0) common+=(--disable-gpu-prefix-read) ;;
-@@ -38,7 +58,7 @@
+@@ -38,7 +59,7 @@
      local d="$root/${policy}-$cap"
      local binary=$binaries/hybrid-prefix-eviction/pegaflow-server
      if [[ $policy == adaptive ]]; then tree=$adaptive; binary=$binaries/adaptive/pegaflow-server; fi
@@ -86,7 +332,7 @@
      local logical_bytes pool_gib
      if [[ $cap == *GB ]]; then
          logical_bytes=$(python3 -c 'from decimal import Decimal; import sys; print(int(Decimal(sys.argv[1]) * 10**9))' "${cap%GB}")
-@@ -65,7 +85,7 @@
+@@ -65,7 +86,7 @@
      fi
      mkdir "$d" || return 1
      local rc=0
@@ -95,3 +341,83 @@
          "$python" sim_conn.py "${common[@]}" "${flags[@]}" \
          --exe "$binary" --server-logs "$d" \
          --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \
+@@ -84,6 +105,15 @@
+ elif [[ $# -ne 1 ]]; then
+     echo "usage: $0 OUTPUT [base|stride|adaptive GIB_PER_P]" >&2
+     exit 2
++fi
++if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
++    idx=${REPLAY_PORT_SLOT:-0}
++    for cap in 62.5 125 250 500 1000 2000; do
++        REPLAY_512_CONTROL=1 run base "${cap}GB" "$idx"
++        (unset REPLAY_512_CONTROL; run stride "${cap}GB" "$((idx+1))")
++        idx=$((idx+2))
++    done
++    exit
+ fi
+ # Existing completed arms may have been run with a different default.
+ python3 - "$root" "$gpu_blocks" "${REPLAY_GPU_PREFIX_READ:-1}" <<'PYTHON'
+--- a/native_gpu.py
++++ b/native_gpu.py
+@@ -71,21 +71,46 @@
+ 
+ 
+ class NativeGpu:
+-    def __init__(self, capacity, layout, page, max_model_len, chunk, kimi):
+-        groups = []
+-        for ns in sorted(layout.namespaces, key=lambda spec: spec.gid):
+-            if ns.group.kind == "checkpoint":
+-                spec = MambaSpec(block_size=page, shapes=((1,),), dtypes=(torch.float32,),
+-                                 page_size_padded=ns.page_bytes, mamba_cache_mode="align")
+-            elif kimi:
+-                spec = MLAAttentionSpec(block_size=page, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+-            else:
+-                spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256, dtype=torch.bfloat16)
+-            groups.append(KVCacheGroupSpec(list(ns.layers), spec))
+-        cfg = KVCacheConfig(num_blocks=capacity, kv_cache_tensors=[], kv_cache_groups=groups,
+-                            prefix_cache_retention_interval=0)
+-        self.manager = KVCacheManager(cfg, max_model_len, scheduler_block_size=page,
+-                                      hash_block_size=page, max_in_flight_tokens=chunk)
++    def __init__(self, capacity, layout, page, max_model_len, chunk, kimi, *, native_config=None, profile=None):
++        if native_config is not None:
++            from vllm.v1.core.sched.scheduler import Scheduler
++
++            self.manager = KVCacheManager(native_config, max_model_len,
++                scheduler_block_size=profile["scheduler_block_tokens"], hash_block_size=page,
++                max_in_flight_tokens=chunk, dcp_world_size=profile["dcp"], use_eagle=True,
++                num_prefill_lookahead=1)
++            mamba = next(g.kv_cache_spec for g in native_config.kv_cache_groups if isinstance(g.kv_cache_spec, MambaSpec))
++            split = SimpleNamespace(
++                cache_config=SimpleNamespace(block_size=min(
++                    g.kv_cache_spec.block_size for g in native_config.kv_cache_groups
++                    if g.kv_cache_spec.prefix_cacheable)),
++                block_size=profile["scheduler_block_tokens"],
++                scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
++                max_num_scheduled_tokens=chunk, use_eagle_block_drop=True, hash_block_size=page,
++                mamba_partial_cache_hit=self.manager.coordinator.enable_partial_hash_hits,
++                mamba_shared_prefix_checkpoint=self.manager.mamba_shared_prefix_checkpoint,
++                mamba_prefill_checkpoint_alignment=mamba.prefill_checkpoint_alignment,
++                mamba_has_prefill_checkpoint_blocks=mamba.num_prefill_checkpoint_blocks > 0,
++            )
++            def chunk_size(req, before, count):
++                req.num_computed_tokens = before
++                return Scheduler._mamba_block_aligned_split(split, req, count)
++            self.chunk_size = chunk_size
++        else:
++            groups = []
++            for ns in sorted(layout.namespaces, key=lambda spec: spec.gid):
++                if ns.group.kind == "checkpoint":
++                    spec = MambaSpec(block_size=page, shapes=((1,),), dtypes=(torch.float32,),
++                                     page_size_padded=ns.page_bytes, mamba_cache_mode="align")
++                elif kimi:
++                    spec = MLAAttentionSpec(block_size=page, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
++                else:
++                    spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256, dtype=torch.bfloat16)
++                groups.append(KVCacheGroupSpec(list(ns.layers), spec))
++            cfg = KVCacheConfig(num_blocks=capacity, kv_cache_tensors=[], kv_cache_groups=groups,
++                                prefix_cache_retention_interval=0)
++            self.manager = KVCacheManager(cfg, max_model_len, scheduler_block_size=page,
++                                          hash_block_size=page, max_in_flight_tokens=chunk)
+         self.capacity = capacity - 1
+         self.lookup_cache = PrefixLookupCache(self.manager)
+         self.pool = self.manager.block_pool

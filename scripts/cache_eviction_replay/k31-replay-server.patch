@@ -1,0 +1,71 @@
+--- a/pegaflow-core/src/objects.rs
++++ b/pegaflow-core/src/objects.rs
+@@ -727,6 +727,13 @@
+     }
+ 
+     /// Local and backing-tier availability without transferring checkpoint payloads.
++    pub fn replay_local_members(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, EngineError> {
++        if !self.noop_copies() {
++            return Err(EngineError::InvalidArgument("requires noop replay".into()));
++        }
++        Ok(self.storage.replay_local_members(&keys.iter().map(ObjectKey::block_key).collect::<Vec<_>>()))
++    }
++
+     pub async fn locate_checkpoint_members(
+         &self,
+         instance: &str,
+--- a/pegaflow-core/src/pinned_pool.rs
++++ b/pegaflow-core/src/pinned_pool.rs
+@@ -140,7 +140,7 @@
+     /// Upper bound for simultaneous allocations in the pinned pool.
+     const MAX_ALLOCS: u32 = 4_000_000;
+     /// Alignment for unit size (512 bytes for Direct I/O compatibility)
+-    const UNIT_ALIGNMENT: u64 = 512;
++    const UNIT_ALIGNMENT: u64 = 1; // Replay binary: one physical byte represents 512 logical bytes.
+ 
+     /// Calculate unit size that fits pool_size into u32 range
+     fn compute_unit_size(pool_size: u64, hint: Option<NonZeroU64>) -> u64 {
+--- a/pegaflow-core/src/storage/mod.rs
++++ b/pegaflow-core/src/storage/mod.rs
+@@ -461,6 +461,10 @@
+         self.read_cache.get_blocks_aligned(keys)
+     }
+ 
++    pub(crate) fn replay_local_members(&self, keys: &[BlockKey]) -> Vec<bool> {
++        self.read_cache.contains_keys(keys)
++    }
++
+     pub(crate) async fn locate_members(&self, keys: &[BlockKey]) -> (Vec<bool>, Vec<bool>) {
+         let local = self.read_cache.contains_keys(keys);
+         let mut available = local.clone();
+--- a/pegaflow-proto/proto/engine.proto
++++ b/pegaflow-proto/proto/engine.proto
+@@ -481,7 +481,10 @@
+ message ReplayPeer { string address = 1; }
+ message ReplayConnected {}
+ 
++message ReplayLocalMembers { repeated bool present = 1; }
++
+ service ReplayRanks {
++  rpc LocalMembers(ReplayRankBatch) returns (ReplayLocalMembers);
+   rpc ConnectPeer(ReplayPeer) returns (ReplayConnected);
+   rpc ProbeUntilHit(ReplayProbes) returns (ReplayResults);
+   rpc Probe(ReplayProbe) returns (ReplayAnswers);
+--- a/pegaflow-server/src/service.rs
++++ b/pegaflow-server/src/service.rs
+@@ -43,6 +43,15 @@
+ 
+ #[tonic::async_trait]
+ impl ReplayRanks for GrpcEngineService {
++    async fn local_members(
++        &self, request: Request<ReplayRankBatch>,
++    ) -> Result<Response<crate::proto::engine::ReplayLocalMembers>, Status> {
++        let keys = request.into_inner().keys.into_iter()
++            .map(|key| Self::object_key(Some(key))).collect::<Result<Vec<_>, _>>()?;
++        let present = self.engine.replay_local_members(&keys).map_err(Self::map_engine_error)?;
++        Ok(Response::new(crate::proto::engine::ReplayLocalMembers { present }))
++    }
++
+     async fn connect_peer(
+         &self,
+         request: Request<crate::proto::engine::ReplayPeer>,
