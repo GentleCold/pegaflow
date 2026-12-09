@@ -1,4 +1,18 @@
-# Kimi-K3 tight-pool replay
+# Kimi hybrid-cache capacity replay
+
+New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The replay host and the serving build have different vLLM versions. On the deployed PegaFlow connector, registration of group 3 fails because MLA and indexer pages in the same group have different sizes. Until registration and multi-span restores work end to end, the Pro capacity sweep has no measured scores.
+
+Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Copy `k31_layout.py`, `k31-prefill.json`, the pinned target's official `config.json` and the draft's `dspark-config.json` into `../research/k31-profile`. The layout verifier runs on the replay vLLM installation. Source data preparation runs on the archive host, using the official target tokenizer and vision processor.
+
+```bash
+python k31_layout.py config.json dspark-config.json
+python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR PRO_INPUT_DIR --media-manifest verified-images.json
+K31_INPUT_DIR=/path/to/PRO_INPUT_DIR bash "$code/run.sh" base kimi 125 old 130
+```
+
+Place `k31-prefill.json` beside both Python tools. The optional image manifest maps the SHA-256 of each exact URL string to its original width, height and stable media_id. Supply the same ID for verified aliases. For inline images the default ID is the SHA-256 of the upload bytes. Missing image metadata stops the export. The exporter joins by original request ID and aligns the timing rows, writes both prompt lengths and page keys from the same tokens, and copies the completion schedule.
+
+## Historical Kimi-K3 tight-pool replay
 
 Run from the existing server-in-the-loop replay root on the RTX 4090 host. The single server source is the fixed-grid plus observed-fork build in `policy-study/build-fork-only/src`. The split source is the fixed-batch attribution build in `policy-study/fork-split-review/build-split/src`. Each uses its original TP8 connector and registration. The patches here operate on those replay builds.
 
@@ -17,9 +31,9 @@ Set `code` to the absolute directory holding these scripts and patches on the ho
 ```bash
 bash "$code/build.sh" single
 cd replay
-bash "$code/run.sh" base kimi 125 old 130
-bash "$code/run.sh" base kimi 125 both 131
-bash "$code/run.sh" single kimi 125 both 132
+bash "$code/run.sh" --historical-k3 base kimi 125 old 130
+bash "$code/run.sh" --historical-k3 base kimi 125 both 131
+bash "$code/run.sh" --historical-k3 single kimi 125 both 132
 ```
 
 Arguments are policy (`base`, `single`, `split`), trace, decimal GB/P, treatment, free port slot and optional repeat. `old` uses the 512-object batch and full-candidate membership fetch. `bytes` changes reclaim only. `demand` changes checkpoint fetch only. `both` is the current candidate. Repeat 2 uses another random seed for the split candidate. Each configuration starts eight fresh processes and scores the final 12 minutes of a 15-minute trace. Use distinct port slots with free service, MetaServer and metrics ports.

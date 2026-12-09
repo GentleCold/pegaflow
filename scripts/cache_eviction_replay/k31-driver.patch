@@ -1,0 +1,97 @@
+--- a/sim_conn.py
++++ b/sim_conn.py
+@@ -637,13 +637,22 @@
+         ap.error("the trace upper bound requires the full measurement window (--warm 0)")
+ 
+     profile = json.load(open(a.layout)) if a.layout else None
++    if profile and profile.get("group_block_tokens"):
++        from k31_layout import connector_profile
++
++        try:
++            profile = connector_profile(profile, Path(a.layout).resolve().parent)
++        except layout_mod.Unsupported as exc:
++            ap.error(f'{profile["model"]} connector registration: {exc}')
+     if a.tp is None:
+         a.tp = profile["tp"] if profile else 2
+-    if a.p == 8 and (a.tp != 8 or not profile or profile["model"] != "moonshotai/Kimi-K3"):
+-        ap.error("8P replay requires the Kimi-K3 TP8 layout (--layout ../research/kimi-layout.json)")
++    if a.p == 8 and (a.tp != 8 or not profile or profile["model"] not in ("moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro")):
++        ap.error("8P replay requires a Kimi TP8 layout")
+     if profile:
+         if a.tp != profile["tp"] or [g["kind"] for g in profile["groups"]] != [sem.FULL] + [sem.CHECKPOINT]*3:
+             ap.error("profile and TP or hybrid namespace geometry disagree")
++        if any(g.get("hash_scale", 1) != 1 for g in profile["groups"]):
++            ap.error("the replay probe requires equal token spans for full pages and checkpoints")
+         BT = profile["block_tokens"]
+         HB = BT // 64
+     layout = make_layout(a.tp, profile)
+--- a/capacity_sweep.sh
++++ b/capacity_sweep.sh
+@@ -4,25 +4,45 @@
+ root=${1:?output root}
+ mkdir -p "$root"
+ root=$(realpath "$root")
+-inputs=${K3_INPUT_DIR:-../kimi-768-inputs}
+-drive=${K3_DRIVE_DIR:-/ppio/k3/full}
++if [[ ${REPLAY_HISTORICAL_K3:-0} == 1 ]]; then
++    layout=../research/kimi-layout.json
++    inputs=${K3_INPUT_DIR:-../kimi-768-inputs}
++    drive=${K3_DRIVE_DIR:-/ppio/k3/full}
++else
++    layout=${K31_PROFILE_DIR:-../research/k31-profile}/k31-prefill.json
++    inputs=${K31_INPUT_DIR:-../kimi-pro-inputs}
++    drive=$inputs
++fi
+ python=/root/kexi/pegaflow/python/.venv/bin/python
+ hybrid=/root/kexi/pegaflow-hybrid-prefix-eviction
+ adaptive=/root/kexi/pegaflow-adaptive
+ export PYTHONHOME=/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu
+ export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
+ export PATH=/root/kexi/pegaflow/python/.venv/bin:$PATH
+-export TOKIO_WORKER_THREADS=4 PEGAFLOW_REPLAY_BYTE_DIVISOR=1728
++export TOKIO_WORKER_THREADS=4
++export PEGAFLOW_REPLAY_BYTE_DIVISOR=1728
++scale=0.0005787037037037037
+ # Single B300 TP8 replica: 96% of 275040 MiB/card minus its share of
+ # 1560860324864 packed weight bytes. Other runtime allocations reduce actual KV.
+ rank_bytes=$((275040 * 1024 * 1024 * 96 / 100 - 1560860324864 / 8))
+ b300_max_blocks=$((rank_bytes / (24 * 884736)))
+ # Use half the ceiling in policy studies to expose host and peer hits.
+ gpu_blocks=${REPLAY_GPU_BLOCKS:-$((b300_max_blocks / 2))}
++chunk=8192
++max_seqs=8
++if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
++    profile_settings=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["gpu_blocks"], p["max_num_batched_tokens"], p["max_num_seqs"])' "$layout")
++    read -r gpu_blocks chunk max_seqs <<< "$profile_settings"
++    # All four observed sizes share only 512 bytes. The RDMA harness needs a
++    # 512-byte multiple per physical layer slot, so no integer divisor fits.
++    export PEGAFLOW_REPLAY_BYTE_DIVISOR=1
++    scale=1
++    export PYTHONPATH="$(dirname "$layout")${PYTHONPATH:+:$PYTHONPATH}"
++fi
+ [[ $gpu_blocks =~ ^[1-9][0-9]*$ ]] && (( gpu_blocks >= 2 )) || { echo "invalid GPU block budget: $gpu_blocks" >&2; exit 2; }
+ binaries=$(realpath "${REPLAY_BIN_DIR:-../descriptor-build}")
+ common=("$inputs/work.jsonl" "$drive/drive.jsonl" --fin "$drive/fin.json"
+-        --layout ../research/kimi-layout.json --p 8 --tp 8 --gpu "$gpu_blocks" --chunk 8192 --warm 0 --window 0.05
++        --layout "$layout" --p 8 --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs" --warm 0 --window 0.05
+         --timing-profile ../research/timing-profile.json)
+ case ${REPLAY_GPU_PREFIX_READ:-1} in
+     0) common+=(--disable-gpu-prefix-read) ;;
+@@ -38,7 +58,7 @@
+     local d="$root/${policy}-$cap"
+     local binary=$binaries/hybrid-prefix-eviction/pegaflow-server
+     if [[ $policy == adaptive ]]; then tree=$adaptive; binary=$binaries/adaptive/pegaflow-server; fi
+-    local scale=0.0005787037037037037 flags=()
++    local flags=()
+     local logical_bytes pool_gib
+     if [[ $cap == *GB ]]; then
+         logical_bytes=$(python3 -c 'from decimal import Decimal; import sys; print(int(Decimal(sys.argv[1]) * 10**9))' "${cap%GB}")
+@@ -65,7 +85,7 @@
+     fi
+     mkdir "$d" || return 1
+     local rc=0
+-    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$tree/python}" /usr/bin/time -f '%e' -o "$d/wall-seconds" \
++    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$tree/python}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/time -f '%e' -o "$d/wall-seconds" \
+         "$python" sim_conn.py "${common[@]}" "${flags[@]}" \
+         --exe "$binary" --server-logs "$d" \
+         --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \

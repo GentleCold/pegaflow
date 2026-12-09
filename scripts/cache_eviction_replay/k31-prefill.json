@@ -1,0 +1,42 @@
+{
+  "model": "moonshotai/Kimi-K3.1-Pro",
+  "revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+  "prefill_log": "prefill-host-172-16-1-246-20261208_093845.log",
+  "serving_vllm": "0.34.0rc1.dev543+g6edadd88",
+  "tp": 8,
+  "dcp": 8,
+  "expert_parallel": true,
+  "gpu_prefix_read": true,
+  "kv_dtype": "fp8",
+  "indexer_dtype": "mxfp4",
+  "mamba_conv_dtype": "float32",
+  "mamba_ssm_dtype": "float32",
+  "draft_model": "Inferact/Kimi-K3.1-Pro-DSpark",
+  "num_speculative_tokens": 4,
+  "prefix_match_unit": 1408,
+  "group_block_tokens": [
+    1408,
+    1408,
+    1408,
+    11264,
+    1408
+  ],
+  "scheduler_block_tokens": 11264,
+  "gpu_blocks": 1231,
+  "available_kv_gib_per_rank": 25.15,
+  "gpu_kv_cache_tokens_reported": 9154589,
+  "registered_regions": 76,
+  "mamba_state_bytes_per_rank": [
+    129024,
+    786432
+  ],
+  "layer_page_bytes_per_rank": [
+    95744,
+    720896,
+    811008,
+    915456
+  ],
+  "kv_cache_layout": "BLHNC",
+  "max_num_batched_tokens": 16384,
+  "max_num_seqs": 32
+}

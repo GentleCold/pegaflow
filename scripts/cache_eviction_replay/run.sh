@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # From the regular replay directory with the optional query-to-consumed-lease tracing enabled.
 set -euo pipefail
+if [[ ${1:-} == --historical-k3 ]]; then
+    export REPLAY_HISTORICAL_K3=1
+    shift
+else
+    export REPLAY_HISTORICAL_K3=0
+fi
 policy=${1:?base, single, split}
 trace=${2:?kimi or agentx}
 gb=${3:?decimal GB/P}
@@ -24,7 +30,14 @@ case $arm in
 esac
 case $trace in
     kimi) export REPLAY_LIMIT=10014 ;;
-    agentx) export REPLAY_LIMIT=3956 K3_INPUT_DIR=../../agentx-k3/inputs K3_DRIVE_DIR=../../agentx-k3/inputs ;;
+    agentx)
+        export REPLAY_LIMIT=3956
+        if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
+            export K3_INPUT_DIR=../../agentx-k3/inputs K3_DRIVE_DIR=../../agentx-k3/inputs
+        else
+            export K31_INPUT_DIR=${K31_INPUT_DIR:-../../agentx-k31/inputs}
+        fi
+        ;;
     *) exit 2 ;;
 esac
 case $policy in
@@ -33,12 +46,17 @@ case $policy in
     split) variant=adaptive; export REPLAY_BIN_DIR=$study/verified/split ;;
     *) exit 2 ;;
 esac
-export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
+if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
+    export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
+    runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS"
+else
+    runs="runs-k31-pro"
+fi
 export REPLAY_GPU_PREFIX_READ=${REPLAY_GPU_PREFIX_READ:-1}
 case $REPLAY_GPU_PREFIX_READ in
     0|1) ;;
     *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
 esac
-runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS-read-$REPLAY_GPU_PREFIX_READ"
+runs="$runs-read-$REPLAY_GPU_PREFIX_READ"
 out=$study/$runs/$trace-$policy-$arm-$rep
 bash capacity_sweep.sh "$out" "$variant" "${gb}GB"
