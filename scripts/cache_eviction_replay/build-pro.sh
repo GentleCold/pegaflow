@@ -13,6 +13,7 @@ cd "$stage/src"
 patch --fuzz=0 -p1 < "$code/k31-replay-server.patch"
 patch --fuzz=0 -R -p1 < "$code/object-reclaim.patch"
 patch --fuzz=0 -p1 < "$code/k31-demand-members.patch"
+patch --fuzz=0 -p1 < "$code/k31-shallow.patch"
 if [[ ${2:-} == grid ]]; then patch --fuzz=0 -p1 < "$code/k31-recovery-grid.patch"; fi
 source ~/.cargo/env
 export CUDA_HOME=/usr/local/cuda-13.0 PYO3_PYTHON=/root/kexi/pegaflow/python/.venv/bin/python

@@ -74,7 +74,7 @@ else
     unset REPLAY_TRACK_KDA
     export REPLAY_BIN_DIR=${K31_BIN_DIR:-../policy-study/k31-pro/bin}
     export REPLAY_CONNECTOR_DIR=${K31_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
-    runs="runs-k31-pro-batched-v0.35.0-dcp${REPLAY_DCP:-8}"
+    runs="runs-k31-pro-shallow-batched-v0.35.0-dcp${REPLAY_DCP:-8}"
 fi
 export REPLAY_GPU_PREFIX_READ=${REPLAY_GPU_PREFIX_READ:-1}
 case $REPLAY_GPU_PREFIX_READ in
