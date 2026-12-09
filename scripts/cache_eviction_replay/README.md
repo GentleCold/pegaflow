@@ -56,3 +56,13 @@ The patch uses `allocate_many` for RPC V2 saves. Each saving rank puts all layer
 Apply `branch-priority.patch` after `object-reclaim.patch` in a separate copy of the canonical single-pool replay source. Both sides of this experiment use independent object allocation and deficit-bounded reclamation. Use the same GPU-enabled `stride` workload, process count, routing and byte budgets. The patch needs no runtime policy flag.
 
 At completion, use the existing per-P path history. If the deepest previously seen page already had a child and this path continues into an unseen suffix, give its MLA pages and selected complete checkpoint positions lower retention priority. Seeing the path again promotes eligible entries. Source copies demoted by transfer or peer hints remain reclaimable. Extending a previously childless tip uses ordinary retention. The regression test exercises extension, first divergence, repeat and source demotion across MLA and three checkpoint namespaces.
+
+## Repeated fan-out experiment
+
+Apply `fork-return.patch` to the canonical single-pool source after `object-reclaim.patch`. It is a standalone alternative to `branch-priority.patch`. The normal entry point and GPU-enabled replay settings are the same.
+
+One boolean per entry in the existing local path history records whether its previous departure discovered a new child. At an already observed fork, two consecutive departures into new children lower retention priority for the latter suffix's MLA and selected checkpoint objects. Reuse can promote objects marked for this reason. The normal reverse-order refresh still touches an RDMA-demoted object that already belongs to the low-priority queue. The focused core test checks its queue position relative to another demoted object.
+
+Resident-byte charts count an MLA page as supporting recovery if it belongs to a gap-free external path from the root to a complete checkpoint. Actual external demand for that page can be measured separately from the slice `path[lb:rb]` in later completed lookups. The checkpoint used by such a lookup is at `path[rb-1]` when `rb > lb`. A logical key can match again after migration or reinsertion.
+
+For reclaim experiments, `allocate_many(size, count, node)` first allocates available independent regions. A single-region deficit is `size - largest_free` when positive. A batch may still need `(count - allocated) * size` bytes. Check the fit of one contiguous region on the target node, retry allocation after reclaim, and count both pressure passes and evicted bytes. The first indivisible victim can exceed a pass budget.

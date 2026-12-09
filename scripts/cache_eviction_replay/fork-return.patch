@@ -1,0 +1,284 @@
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -26,6 +26,7 @@
+     BackupHint,
+     /// Prefix refresh soft-demoted superseded intermediate checkpoints or SWA blocks.
+     PrefixEviction,
++    BranchSuffix,
+ }
+ 
+ impl DemotionReason {
+@@ -34,7 +35,7 @@
+             Self::TransferRelease => &*DEMOTION_TRANSFER,
+             Self::ReclaimHint => &*DEMOTION_RECLAIM_HINT,
+             Self::BackupHint => &*DEMOTION_BACKUP_HINT,
+-            Self::PrefixEviction => &*DEMOTION_PREFIX_EVICTION,
++            Self::PrefixEviction | Self::BranchSuffix => &*DEMOTION_PREFIX_EVICTION,
+         }
+     }
+ }
+@@ -95,6 +96,7 @@
+ struct PageHistory {
+     first_child: Option<Vec<u8>>,
+     fork: bool,
++    last_child_was_new: bool,
+ }
+ 
+ impl Default for PrefixHistory {
+@@ -106,23 +108,30 @@
+ }
+ 
+ impl PrefixHistory {
+-    /// Return offsets on this path where this P has observed distinct children.
+-    fn observe(&mut self, full: &PrefixBlockGroup) -> HashSet<usize> {
++    /// Record the completed path and return forks, its deepest seen page, and whether its last departure at a known fork discovered a child.
++    fn observe(&mut self, full: &PrefixBlockGroup) -> (HashSet<usize>, usize, bool) {
++        let mut shared = 0;
++        let mut previous_exit_was_new_at_fork = false;
+         let mut forks = HashSet::new();
+         for (index, key) in full.keys.iter().enumerate() {
+             let depth = index + 1;
+             let next = full.keys.get(depth);
++            let next_is_new = next.is_some_and(|child| !self.pages.contains_key(child));
+             let Some(page) = self.pages.get_mut(key) else {
+                 self.pages.insert(
+                     key.clone(),
+                     PageHistory {
+                         first_child: next.map(|child| child.hash.clone()),
+                         fork: false,
++                        last_child_was_new: false,
+                     },
+                 );
+                 continue;
+             };
++            shared = depth;
++            previous_exit_was_new_at_fork = page.fork && page.last_child_was_new;
+             if let Some(next) = next {
++                page.last_child_was_new = next_is_new;
+                 if let Some(child) = &page.first_child {
+                     page.fork |= child != &next.hash;
+                 } else {
+@@ -133,7 +142,7 @@
+                 forks.insert(depth * full.block_tokens);
+             }
+         }
+-        forks
++        (forks, shared, previous_exit_was_new_at_fork)
+     }
+ }
+ 
+@@ -387,7 +396,7 @@
+             min_token_span(groups).map_or(0, |m| full_bound.map_or(m, |f| m.min(f)))
+         };
+ 
+-        let forks = match full_groups {
++        let (forks, shared, previous_exit_was_new_at_fork) = match full_groups {
+             [full]
+                 if keep_step_tokens > 0
+                     && !checkpoint_groups.is_empty()
+@@ -395,7 +404,7 @@
+             {
+                 self.prefix_history.lock().observe(full)
+             }
+-            _ => HashSet::new(),
++            _ => (HashSet::new(), 0, false),
+         };
+         let mut keep_anchors_asc = Vec::new();
+         let mut drop_ckpt_asc = Vec::new();
+@@ -434,6 +443,29 @@
+             );
+         }
+ 
++        let mut new_branch_keys = HashSet::new();
++        let mut repeated_keys = HashSet::new();
++        if let [full] = full_groups
++            && keep_step_tokens > 0
++            && !checkpoint_groups.is_empty()
++            && window_groups.is_empty()
++        {
++            let new_branch = previous_exit_was_new_at_fork && shared < full.keys.len();
++            repeated_keys.extend(&full.keys[..shared]);
++            if new_branch {
++                new_branch_keys.extend(&full.keys[shared..]);
++            }
++            for &t in &keep_anchors_asc {
++                let keys = checkpoint_groups
++                    .iter()
++                    .map(|g| &g.keys[t / g.block_tokens - 1]);
++                if t <= shared * full.block_tokens {
++                    repeated_keys.extend(keys);
++                } else if new_branch {
++                    new_branch_keys.extend(keys);
++                }
++            }
++        }
+         let refresh_order = build_refresh_order(
+             full_groups,
+             checkpoint_groups,
+@@ -441,17 +473,36 @@
+             &keep_anchors_asc,
+             &forks,
+         );
++        let mut total_demoted = 0usize;
+         for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+             let mut inner = self.inner.lock();
+             let mut promoted = Promoted::default();
++            let mut demoted = Demoted::default();
+             for &(key, promote_tip) in chunk {
+-                if promote_tip {
++                if new_branch_keys.contains(key) {
++                    let moved = mark_reclaimable_with_generation(
++                        &mut inner,
++                        key,
++                        None,
++                        DemotionReason::BranchSuffix,
++                    );
++                    if moved.is_none() {
++                        touch_in_class(&mut inner, key);
++                    }
++                    demoted.add(moved);
++                } else if promote_tip
++                    || (repeated_keys.contains(key)
++                        && inner.reclaimable.peek(key).is_some_and(|m| {
++                            m.demotion_reason == Some(DemotionReason::BranchSuffix)
++                        }))
++                {
+                     promoted.add(touch_or_promote_prefix_evicted(&mut inner, key));
+                 } else {
+                     touch_in_class(&mut inner, key);
+                 }
+             }
+             promoted.record();
++            total_demoted += demoted.record(DemotionReason::PrefixEviction);
+         }
+ 
+         let demote_items = build_demote_items(
+@@ -460,7 +511,6 @@
+             window_groups,
+             &drop_win_blocks,
+         );
+-        let mut total_demoted = 0usize;
+         for chunk in demote_items.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+             let mut inner = self.inner.lock();
+             let mut moved = Demoted::default();
+@@ -937,8 +993,11 @@
+         return None;
+     }
+     if let Some(metadata) = inner.reclaimable.peek_mut(key) {
+-        if metadata.demotion_reason == Some(DemotionReason::PrefixEviction)
+-            && reason != DemotionReason::PrefixEviction
++        if matches!(
++            metadata.demotion_reason,
++            Some(DemotionReason::PrefixEviction | DemotionReason::BranchSuffix)
++        ) && reason != DemotionReason::BranchSuffix
++            && metadata.demotion_reason != Some(reason)
+             && expected_generation.is_none_or(|generation| metadata.generation == generation)
+         {
+             metadata.demotion_reason = Some(reason);
+@@ -1010,10 +1069,12 @@
+     if inner.retained.get(key).is_some() {
+         return None;
+     }
+-    let can_promote = inner
+-        .reclaimable
+-        .peek(key)
+-        .is_some_and(|m| m.demotion_reason == Some(DemotionReason::PrefixEviction));
++    let can_promote = inner.reclaimable.peek(key).is_some_and(|m| {
++        matches!(
++            m.demotion_reason,
++            Some(DemotionReason::PrefixEviction | DemotionReason::BranchSuffix)
++        )
++    });
+     if can_promote {
+         if let Some(mut metadata) = inner.reclaimable.remove(key) {
+             metadata.demotion_reason = None;
+@@ -1843,6 +1904,89 @@
+     }
+ 
+     #[test]
++    fn successive_new_children_demote_the_new_suffix_until_reuse_except_for_transferred_copies() {
++        let cache = make_cache();
++        let groups_for = |ids: &[u8]| -> Vec<PrefixBlockGroup> {
++            ["mla", "k1", "k2", "k3"]
++                .into_iter()
++                .map(|ns| PrefixBlockGroup {
++                    keys: ids
++                        .iter()
++                        .map(|&id| BlockKey::new(ns.into(), vec![id]))
++                        .collect(),
++                    block_tokens: 1,
++                    window_tokens: 0,
++                })
++                .collect()
++        };
++        let save = |groups: &[PrefixBlockGroup]| {
++            cache.batch_insert(
++                groups
++                    .iter()
++                    .flat_map(|g| &g.keys)
++                    .cloned()
++                    .map(|key| (key, make_block()))
++                    .collect(),
++            );
++        };
++        let observe = |ids: &[u8]| {
++            let groups = groups_for(ids);
++            save(&groups);
++            cache.refresh_prefix(&groups[..1], &groups[1..], &[], 4);
++        };
++        observe(&[1, 2]);
++        observe(&[1, 2, 3]);
++        assert_class(
++            &cache,
++            &BlockKey::new("k1".into(), vec![3]),
++            ResidentClass::Retained,
++        );
++        observe(&[1, 2, 8]);
++        assert_class(
++            &cache,
++            &BlockKey::new("k1".into(), vec![8]),
++            ResidentClass::Retained,
++        );
++        observe(&[1, 2, 8]);
++        observe(&[1, 2, 9]);
++        assert_class(
++            &cache,
++            &BlockKey::new("k1".into(), vec![9]),
++            ResidentClass::Retained,
++        );
++        let groups = groups_for(&[1, 2, 4]);
++        save(&groups);
++        let tip: Vec<_> = ["mla", "k1", "k2", "k3"]
++            .into_iter()
++            .map(|ns| BlockKey::new(ns.into(), vec![4]))
++            .collect();
++        let other = BlockKey::new("other".into(), vec![17]);
++        cache.batch_insert(vec![(other.clone(), make_block())]);
++        cache.mark_reclaimable_keys(
++            &[tip[0].clone(), other.clone()],
++            DemotionReason::TransferRelease,
++        );
++        cache.refresh_prefix(&groups[..1], &groups[1..], &[], 4);
++        {
++            let inner = cache.inner.lock();
++            let mut members = inner.reclaimable.iter().map(|(k, _)| k);
++            assert!(members.any(|k| k == &other));
++            assert!(
++                members.any(|k| k == &tip[0]),
++                "a source already downgraded by RDMA still gets its normal completion touch"
++            );
++        }
++        for key in &tip {
++            assert_class(&cache, key, ResidentClass::Reclaimable);
++        }
++        observe(&[1, 2, 4]);
++        assert_class(&cache, &tip[0], ResidentClass::Reclaimable);
++        for key in &tip[1..] {
++            assert_class(&cache, key, ResidentClass::Retained);
++        }
++    }
++
++    #[test]
+     fn hybrid_history_remembers_forks_and_resets_on_cleanup() {
+         let cache = make_cache();
+         let path = |namespace: &str, ids: &[u8]| PrefixBlockGroup {
