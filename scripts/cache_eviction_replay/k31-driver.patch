@@ -18,7 +18,7 @@
  
  NS = [bytes([0x40 + g]) * 32 for g in range(1 + len(GROUPS))]
  LAYERS = int(os.environ.get("SIM_REAL_LAYERS", "8"))
-@@ -136,6 +137,11 @@
+@@ -136,6 +137,15 @@
              "/pegaflow.ReplayRanks/Load",
              request_serializer=self.batch_type.SerializeToString,
              response_deserializer=message_type("ReplayRankCounts").FromString)
@@ -27,10 +27,14 @@
 +                "/pegaflow.ReplayRanks/LocalMembers",
 +                request_serializer=self.batch_type.SerializeToString,
 +                response_deserializer=message_type("ReplayLocalMembers").FromString)
++            self.available_members = channel.unary_unary(
++                "/pegaflow.ReplayRanks/AvailableMembers",
++                request_serializer=self.batch_type.SerializeToString,
++                response_deserializer=message_type("ReplayLocalMembers").FromString)
          self.probe = HybridProbe(channel, message_type)
          self.connected_peers = []
          self.rank_clients = [EngineRpcClient(f"http://{endpoint}") for _ in range(tp)]
-@@ -143,8 +149,9 @@
+@@ -143,8 +153,9 @@
          self.layout = layout
          self.tp = tp
          self.slices = [int(ns.page_bytes * scale) for ns in layout.namespaces]
@@ -42,7 +46,7 @@
          self.spans = [b"".join(struct.pack("<QQ", layer * size, size) for layer in range(len(ns.layers)))
                        for ns, size in zip(layout.namespaces, self.slices, strict=True)]
          self.region_bytes = max(size * len(ns.layers) for ns, size in zip(layout.namespaces, self.slices))
-@@ -168,7 +175,7 @@
+@@ -168,7 +179,7 @@
          unconfirmed = set()
          for i in range(0, len(objs), SAVE_BATCH):
              part = objs[i:i + SAVE_BATCH]
@@ -51,7 +55,7 @@
              futures = []
              for rank, client in enumerate(self.rank_clients):
                  writes = []
-@@ -185,7 +192,7 @@
+@@ -185,7 +196,7 @@
                      if not str(exc).startswith("save_objects rejected: Internal error: storage error: pinned pool exhausted while allocating "):
                          raise
                      self.rejected += 1
@@ -60,7 +64,7 @@
          self.saved.update(o for o in objs if o not in unconfirmed)
          return unconfirmed
  
-@@ -475,13 +482,13 @@
+@@ -475,13 +486,13 @@
      def keys(self, block_hashes):
          # NativeGpu supplies one immutable 32-byte digest per full model page
          # for every group. The scheduler only reads this sequence.
@@ -76,7 +80,7 @@
                                layers=tuple(g["layers"]), namespace=NS[i], page_bytes=g["page_bytes"],
                                num_groups=g["num_groups"], roles=tuple(tuple(v) for v in g["roles"]))
              for i, g in enumerate(profile["groups"])))
-@@ -588,7 +595,7 @@
+@@ -588,7 +599,7 @@
  
  
  def run(resources):
@@ -85,7 +89,7 @@
      started = time.monotonic()
      ap = argparse.ArgumentParser()
      ap.add_argument("work")
-@@ -637,15 +644,35 @@
+@@ -637,15 +648,35 @@
          ap.error("the trace upper bound requires the full measurement window (--warm 0)")
  
      profile = json.load(open(a.layout)) if a.layout else None
@@ -124,7 +128,7 @@
      layout = make_layout(a.tp, profile)
      full = layout.namespaces[0]
      object_bytes = full.page_bytes * len(full.layers) * full.num_groups
-@@ -804,10 +831,14 @@
+@@ -804,10 +835,14 @@
              srv = fleet.connect(i, a.instance, layout, a.scale, schema)
              from ordered_scheduler import OrderedProbeScheduler
              rpc = Rpc(srv.cli, a.policy == "stride", srv.probe)
@@ -141,7 +145,7 @@
              conn.bind_pins(gpu.pin, gpu.pool.free_blocks)
              first_saved_ck = {}
              native_requests = {}
-@@ -854,6 +885,11 @@
+@@ -854,6 +889,11 @@
                      native_requests[n] = gpu.request(rid, L, keys, skip_prefix_read=a.disable_gpu_prefix_read)
                  gpu_req = native_requests[n]
                  hit, local_tokens, junction_tokens = gpu.lookup(gpu_req)
@@ -153,7 +157,7 @@
                  lb, local_junction = local_tokens // BT, junction_tokens // BT
                  too_short = available < min(BT, L - local_tokens)
                  previous = prefetch.pop(n, None)
-@@ -862,7 +898,7 @@
+@@ -862,7 +902,7 @@
                  # every probe, including when only the attention endpoint moves.
                  req.shared_prefix_boundary = local_junction * BT
                  completed = completed_probes.pop(n, None)
@@ -162,7 +166,7 @@
                      completed, lb, conn._reqs[rid].junction, keys, L, offered, absent_mla)
                  if reuse:
                      ext_tok, waiting = resume_probe(conn, req, local_tokens, completed[1])
-@@ -891,6 +927,12 @@
+@@ -891,6 +931,12 @@
                      del waiting_reqs[n]
                      heapq.heappush(h, (now + wait, 6, n))
                      return True
@@ -175,7 +179,7 @@
                  if not ext_b and too_short:
                      st["budget_reprobes"] += 1
                      prefetch[n] = req, lb
-@@ -898,7 +940,8 @@
+@@ -898,7 +944,8 @@
                  # vLLM gates admission on the whole input fitting, then
                  # allocates it in chunks. Keep room for chunks already in flight.
                  pages = (L + BT - 1) // BT
@@ -185,7 +189,7 @@
                  future = sum(e["reserved"] + (len(GROUPS) if not e.get("progress") else 0)
                               for e in pend.values())
                  used = gpu.active_blocks
-@@ -928,7 +971,7 @@
+@@ -928,7 +975,7 @@
                  st["load_wall_seconds"] += time.monotonic() - wall
                  st["loads"] += objects
                  pend[n] = dict(rid=rid, gpu_req=gpu_req, progress=rb*BT,
@@ -194,7 +198,7 @@
                                 local=lb, resume=rb, junction=top, prefill_end=t_end)
                  if timing and objects and t_end > now:
                      wait = min(objects * timing["load_seconds_per_object"],
-@@ -945,6 +988,8 @@
+@@ -945,6 +992,8 @@
                  origin = conn.origins.pop(rid, None)
                  if a.dump:
                      tier = {}
@@ -203,7 +207,7 @@
                      if ext_b and origin is not None:
                          lease, begin, end, ram = origin
                          if (begin, end) != (lb * BT, rb * BT) or not any(
-@@ -971,10 +1016,16 @@
+@@ -971,10 +1020,16 @@
                  if remaining == 0 or available < min(BT, remaining):
                      return available
                  end = min(before + available, req.num_tokens)
@@ -222,7 +226,7 @@
                  count = end - before
                  if not gpu.allocate_step(req, before, count):
                      st["gpu_admission_deferrals"] += 1
-@@ -982,7 +1033,7 @@
+@@ -982,7 +1037,7 @@
                  req.num_in_flight_tokens += count
                  req.num_computed_tokens = end
                  ent["progress"] = end
@@ -231,7 +235,7 @@
                  scheduled.append((n, before, count))
                  return available - count
  
-@@ -1040,14 +1091,14 @@
+@@ -1040,14 +1095,14 @@
                  forward_progress[i] = step + 1
                  if objs:
                      for obj in objs:
@@ -249,7 +253,17 @@
                                  first_saved_ck.setdefault(obj, now)
                      conn.on_saved_through(step)
                  for n,before,count in scheduled:
-@@ -1119,7 +1170,7 @@
+@@ -1116,10 +1171,17 @@
+             st.update(probe_batches=conn.series, probes_executed=conn.executed,
+                       released_misses=conn.released_misses)
+             st["worker_cpu_seconds"] = time.process_time() - cpu_started
++            if pro:
++                if conn.error:
++                    raise conn.error
++                st["demand"] = conn.demand
++                st["metadata_probes"] = conn.metadata_probes
++                st["max_checkpoint_query"] = conn.max_checkpoint_query
++                st["stale_endpoints"] = conn.stale_endpoints
              st["rank_saves"] = srv.rank_saves
              st["lookup_signals"] = rpc.lookup_signals
              st["refresh_rpcs"] = rpc.refreshes
@@ -258,7 +272,7 @@
                  raise ValueError(f"adaptive lookup feedback missing on P{i}: {rpc.lookup_signals} successful signals")
              st["connected_peers"] = srv.connected_peers
              res = dict(st=st, tot=tot, loc=loc, ext=ext,
-@@ -1225,7 +1276,9 @@
+@@ -1225,7 +1287,9 @@
              alpha=a.alpha, route="recorded" if recorded else "3p1d-prefix-pages",
              route_why=router.why, route_sha256=route_digest.hexdigest(),
              gpu=a.gpu, gpu_prefix_read=not a.disable_gpu_prefix_read, local_tokens=loc, external_tokens=ext, policy=a.policy,
@@ -269,7 +283,7 @@
              pool_devices=a.pool_devices, blockwise_alloc=a.blockwise_alloc,
              rdma_byte_divisor=int(os.environ.get("PEGAFLOW_REPLAY_BYTE_DIVISOR", "1")), p=a.p, chunk=a.chunk,
              requests=len(reqs), prompt_tok=tot,
-@@ -1233,9 +1286,9 @@
+@@ -1233,9 +1297,9 @@
              total_pct=round(100 * (loc + ext) / tot, 2),
              model=(profile or {}).get("model", "Qwen3.5-4B"), page_tokens=BT,
              object_bytes=[ns.page_bytes * len(ns.layers) * ns.num_groups for ns in layout.namespaces],
@@ -357,22 +371,27 @@
          "$python" sim_conn.py "${common[@]}" "${flags[@]}" \
          --exe "$binary" --server-logs "$d" \
          --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \
-@@ -85,6 +110,15 @@
+@@ -84,6 +109,20 @@
+ elif [[ $# -ne 1 ]]; then
      echo "usage: $0 OUTPUT [base|stride|adaptive GIB_PER_P]" >&2
      exit 2
- fi
++fi
 +if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
 +    idx=${REPLAY_PORT_SLOT:-0}
 +    for cap in 62.5 125 250 500 1000 2000; do
-+        REPLAY_512_CONTROL=1 run base "${cap}GB" "$idx"
-+        (unset REPLAY_512_CONTROL; run stride "${cap}GB" "$((idx+1))")
-+        idx=$((idx+2))
++        (unset REPLAY_PRO_DEMAND; REPLAY_512_CONTROL=1 REPLAY_ALL_CHECKPOINTS=1 run base "${cap}GB" "$idx")
++        (
++            unset REPLAY_512_CONTROL REPLAY_ALL_CHECKPOINTS
++            export REPLAY_PRO_DEMAND=1
++            (root="$root/common"; mkdir -p "$root"; run base "${cap}GB" "$((idx+1))")
++            run stride "${cap}GB" "$((idx+2))"
++        )
++        idx=$((idx+3))
 +    done
 +    exit
-+fi
+ fi
  # Existing completed arms may have been run with a different default.
  python3 - "$root" "$gpu_blocks" "${REPLAY_GPU_PREFIX_READ:-1}" <<'PYTHON'
- import json
 --- a/native_gpu.py
 +++ b/native_gpu.py
 @@ -4,8 +4,7 @@

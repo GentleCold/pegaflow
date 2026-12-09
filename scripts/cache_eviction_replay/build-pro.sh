@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build from the canonical single-pool replay source with independent object allocation.
+# Build from the canonical single-pool replay source with the production batch allocation geometry.
 set -euo pipefail
 code=$(cd -- "$(dirname -- "$0")" && pwd)
 root=$PWD
@@ -11,6 +11,8 @@ trap 'rm -rf -- "$stage"' EXIT
 cp -a "$root/policy-study/gpu-reuse-ranking-v1/integration/canonical" "$stage/src"
 cd "$stage/src"
 patch --fuzz=0 -p1 < "$code/k31-replay-server.patch"
+patch --fuzz=0 -R -p1 < "$code/object-reclaim.patch"
+patch --fuzz=0 -p1 < "$code/k31-demand-members.patch"
 if [[ ${2:-} == grid ]]; then patch --fuzz=0 -p1 < "$code/k31-recovery-grid.patch"; fi
 source ~/.cargo/env
 export CUDA_HOME=/usr/local/cuda-13.0 PYO3_PYTHON=/root/kexi/pegaflow/python/.venv/bin/python

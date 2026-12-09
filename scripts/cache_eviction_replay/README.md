@@ -12,17 +12,21 @@ python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR ../kimi-pro-text-i
 bash "$code/build-pro.sh"
 cd replay
 bash "$code/run.sh" base kimi 125 old 130
-bash "$code/run.sh" base kimi 125 bytes 131
-bash "$code/run.sh" single kimi 125 bytes 132
+bash "$code/run.sh" base kimi 125 both 131
+bash "$code/run.sh" single kimi 125 both 132
 ```
 
-For the joint-boundary checkpoint experiment, build with `bash "$code/build-pro.sh" "$PWD/policy-study/k31-grid" grid`. Set `K31_BIN_DIR` to the resulting absolute `bin` directory for a single-pool run. Both Pro arms use the production checkpoint query planner. The baseline uses LRU and a 512-object reclaim batch. The bytes control changes reclaim. All arms use independently allocated objects. Historical K3-only demand-query treatments use the legacy layout.
+All three Pro arms use the PR1 joint-boundary save fix, grouped allocations per namespace and layer, and the usual source demotion on RDMA reads. The baseline uses 512-object LRU and queries all candidate checkpoints. The common arm caps each reclaim pass at 4 GiB of logical resident bytes (up to 512 objects) and reads backing membership for the KDA and sliding-window keys before fetching the deepest supported endpoint. A disappeared member causes a retry at a lower endpoint. The single arm adds deep-anchor retention to the same two changes. This matrix excludes per-object allocation and per-allocation deficit sizing. The optional grid experiment uses a separate build.
 
 Place `k31-prefill.json` beside both Python tools. The Kimi policy run defaults to the text-only input. A request is eligible when its entire supplied message history contains only text. The exporter preserves its original session and turn IDs, arrival time and completion time. The short run selects arrivals before second 900 of the original capture. Score arrivals from second 180. Both warm-up and scoring use only the selected requests.
 
 For a mixed-input experiment, omit `--text-only`, export to a separate directory and set `K31_INPUT_DIR` to that directory in the replay. The optional image manifest maps the SHA-256 of each exact URL string to its original width, height and stable media_id. Supply the same ID for verified aliases. For inline images the default ID is the SHA-256 of the upload bytes. The exporter joins by original request ID, writes both prompt lengths and page keys from the same tokens, and preserves the completion schedule.
 
 For an archive with expired image URLs, add `--simulate-missing-images 840 588 --workers 32` to the export command. The Pro processor gives this assumed resolution 630 visual tokens per unresolved image. These deterministic tokens occupy the image's original place in the prompt. Tool images share an identity across turns when their session, tool call ID and image ordinal match. Other unresolved images use the exact reference. Verified image records take precedence. The output `input-profile.json` records the assumed dimensions, simulated reference count and token totals. Omitting the simulation flag requires all image references to resolve.
+
+## Hit-rate figures
+
+Use one workload per row and one decimal GB/P capacity per column, with the same 0–100% scale. Stack GPU (dark blue), local RAM (teal), peer RDMA (light teal), and misses (light gray). Label the GPU segment, put the total hit rate in bold at the hit/miss boundary, and list RAM and RDMA under each bar. Label the release, parallelism, GPU budget, scoring window, and token denominator. Use a dashed brown line for a measured serial content ceiling and a solid brown line for a computed feasible witness. The figure in the task's `results/dcp-035-kimi.png` is the reference for subsequent 8P runs.
 
 ## Historical Kimi-K3 tight-pool replay
 

@@ -1,0 +1,36 @@
+--- a/pegaflow-proto/proto/engine.proto
++++ b/pegaflow-proto/proto/engine.proto
+@@ -485,6 +485,7 @@
+ 
+ service ReplayRanks {
+   rpc LocalMembers(ReplayRankBatch) returns (ReplayLocalMembers);
++  rpc AvailableMembers(ReplayRankBatch) returns (ReplayLocalMembers);
+   rpc ConnectPeer(ReplayPeer) returns (ReplayConnected);
+   rpc ProbeUntilHit(ReplayProbes) returns (ReplayResults);
+   rpc Probe(ReplayProbe) returns (ReplayAnswers);
+--- a/pegaflow-server/src/service.rs
++++ b/pegaflow-server/src/service.rs
+@@ -43,6 +43,23 @@
+ 
+ #[tonic::async_trait]
+ impl ReplayRanks for GrpcEngineService {
++    async fn available_members(
++        &self, request: Request<ReplayRankBatch>,
++    ) -> Result<Response<crate::proto::engine::ReplayLocalMembers>, Status> {
++        let batch = request.into_inner();
++        let mut present = Vec::with_capacity(batch.keys.len());
++        for group in batch.keys.chunk_by(|a, b| a.namespace == b.namespace) {
++            let namespace = group[0].namespace.as_slice().try_into()
++                .map_err(|_| Status::invalid_argument("invalid namespace"))?;
++            let prefixes = group.iter().map(|k| k.prefix.clone()).collect::<Vec<_>>();
++            let (_, available) = self.engine.locate_checkpoint_members(
++                &batch.instance_id, namespace, &prefixes,
++            ).await.map_err(Self::map_engine_error)?;
++            present.extend(available);
++        }
++        Ok(Response::new(crate::proto::engine::ReplayLocalMembers { present }))
++    }
++
+     async fn local_members(
+         &self, request: Request<ReplayRankBatch>,
+     ) -> Result<Response<crate::proto::engine::ReplayLocalMembers>, Status> {

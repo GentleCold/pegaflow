@@ -20,7 +20,7 @@ case $rep in
 esac
 study=../policy-study/byte-demand
 export REPLAY_TRACK_KDA=1 REPLAY_AUDIT_RECLAIM=1 REPLAY_BLOCKWISE_ALLOC=0
-unset REPLAY_512_CONTROL REPLAY_ALL_CHECKPOINTS REPLAY_CAUSE_ALPHA REPLAY_SPLIT_SKIP_TIP
+unset REPLAY_PRO_DEMAND REPLAY_512_CONTROL REPLAY_ALL_CHECKPOINTS REPLAY_CAUSE_ALPHA REPLAY_SPLIT_SKIP_TIP
 case $arm in
     old) export REPLAY_512_CONTROL=1 REPLAY_ALL_CHECKPOINTS=1 ;;
     bytes) export REPLAY_ALL_CHECKPOINTS=1 ;;
@@ -65,15 +65,16 @@ if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
     export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
     runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS"
 else
-    if [[ $policy == split || $arm == demand || $arm == both ]]; then
-        echo "Pro uses the standard five-group V2 query; choose base/single and old/bytes." >&2
+    if [[ $policy == split ]]; then
+        echo "Pro supports base and single policies." >&2
         exit 2
     fi
+    if [[ $arm == demand || $arm == both ]]; then export REPLAY_PRO_DEMAND=1; fi
     # Pro records tier origins on the consumed V2 lease directly.
     unset REPLAY_TRACK_KDA
     export REPLAY_BIN_DIR=${K31_BIN_DIR:-../policy-study/k31-pro/bin}
     export REPLAY_CONNECTOR_DIR=${K31_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
-    runs="runs-k31-pro-v0.35.0-dcp${REPLAY_DCP:-8}"
+    runs="runs-k31-pro-batched-v0.35.0-dcp${REPLAY_DCP:-8}"
 fi
 export REPLAY_GPU_PREFIX_READ=${REPLAY_GPU_PREFIX_READ:-1}
 case $REPLAY_GPU_PREFIX_READ in
