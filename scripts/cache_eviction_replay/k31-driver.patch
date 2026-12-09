@@ -85,7 +85,7 @@
      started = time.monotonic()
      ap = argparse.ArgumentParser()
      ap.add_argument("work")
-@@ -637,15 +644,34 @@
+@@ -637,15 +644,35 @@
          ap.error("the trace upper bound requires the full measurement window (--warm 0)")
  
      profile = json.load(open(a.layout)) if a.layout else None
@@ -95,7 +95,8 @@
 +        from k31_layout import connector_profile
 +
 +        try:
-+            profile, native_config = connector_profile(profile, Path(a.layout).resolve().parent)
++            profile, native_config = connector_profile(profile, Path(a.layout).resolve().parent,
++                                                       dcp=int(os.environ.get("REPLAY_DCP", profile["dcp"])))
 +        except layout_mod.Unsupported as exc:
 +            ap.error(f'{profile["model"]} connector registration: {exc}')
      if a.tp is None:
@@ -123,7 +124,7 @@
      layout = make_layout(a.tp, profile)
      full = layout.namespaces[0]
      object_bytes = full.page_bytes * len(full.layers) * full.num_groups
-@@ -804,10 +830,14 @@
+@@ -804,10 +831,14 @@
              srv = fleet.connect(i, a.instance, layout, a.scale, schema)
              from ordered_scheduler import OrderedProbeScheduler
              rpc = Rpc(srv.cli, a.policy == "stride", srv.probe)
@@ -140,7 +141,7 @@
              conn.bind_pins(gpu.pin, gpu.pool.free_blocks)
              first_saved_ck = {}
              native_requests = {}
-@@ -854,6 +884,11 @@
+@@ -854,6 +885,11 @@
                      native_requests[n] = gpu.request(rid, L, keys, skip_prefix_read=a.disable_gpu_prefix_read)
                  gpu_req = native_requests[n]
                  hit, local_tokens, junction_tokens = gpu.lookup(gpu_req)
@@ -152,7 +153,7 @@
                  lb, local_junction = local_tokens // BT, junction_tokens // BT
                  too_short = available < min(BT, L - local_tokens)
                  previous = prefetch.pop(n, None)
-@@ -862,7 +897,7 @@
+@@ -862,7 +898,7 @@
                  # every probe, including when only the attention endpoint moves.
                  req.shared_prefix_boundary = local_junction * BT
                  completed = completed_probes.pop(n, None)
@@ -161,7 +162,7 @@
                      completed, lb, conn._reqs[rid].junction, keys, L, offered, absent_mla)
                  if reuse:
                      ext_tok, waiting = resume_probe(conn, req, local_tokens, completed[1])
-@@ -891,6 +926,12 @@
+@@ -891,6 +927,12 @@
                      del waiting_reqs[n]
                      heapq.heappush(h, (now + wait, 6, n))
                      return True
@@ -174,7 +175,7 @@
                  if not ext_b and too_short:
                      st["budget_reprobes"] += 1
                      prefetch[n] = req, lb
-@@ -898,7 +939,8 @@
+@@ -898,7 +940,8 @@
                  # vLLM gates admission on the whole input fitting, then
                  # allocates it in chunks. Keep room for chunks already in flight.
                  pages = (L + BT - 1) // BT
@@ -184,7 +185,7 @@
                  future = sum(e["reserved"] + (len(GROUPS) if not e.get("progress") else 0)
                               for e in pend.values())
                  used = gpu.active_blocks
-@@ -928,7 +970,7 @@
+@@ -928,7 +971,7 @@
                  st["load_wall_seconds"] += time.monotonic() - wall
                  st["loads"] += objects
                  pend[n] = dict(rid=rid, gpu_req=gpu_req, progress=rb*BT,
@@ -193,7 +194,7 @@
                                 local=lb, resume=rb, junction=top, prefill_end=t_end)
                  if timing and objects and t_end > now:
                      wait = min(objects * timing["load_seconds_per_object"],
-@@ -945,6 +987,8 @@
+@@ -945,6 +988,8 @@
                  origin = conn.origins.pop(rid, None)
                  if a.dump:
                      tier = {}
@@ -202,7 +203,7 @@
                      if ext_b and origin is not None:
                          lease, begin, end, ram = origin
                          if (begin, end) != (lb * BT, rb * BT) or not any(
-@@ -971,10 +1015,16 @@
+@@ -971,10 +1016,16 @@
                  if remaining == 0 or available < min(BT, remaining):
                      return available
                  end = min(before + available, req.num_tokens)
@@ -221,7 +222,7 @@
                  count = end - before
                  if not gpu.allocate_step(req, before, count):
                      st["gpu_admission_deferrals"] += 1
-@@ -982,7 +1032,7 @@
+@@ -982,7 +1033,7 @@
                  req.num_in_flight_tokens += count
                  req.num_computed_tokens = end
                  ent["progress"] = end
@@ -230,7 +231,7 @@
                  scheduled.append((n, before, count))
                  return available - count
  
-@@ -1040,14 +1090,14 @@
+@@ -1040,14 +1091,14 @@
                  forward_progress[i] = step + 1
                  if objs:
                      for obj in objs:
@@ -248,7 +249,7 @@
                                  first_saved_ck.setdefault(obj, now)
                      conn.on_saved_through(step)
                  for n,before,count in scheduled:
-@@ -1119,7 +1169,7 @@
+@@ -1119,7 +1170,7 @@
              st["rank_saves"] = srv.rank_saves
              st["lookup_signals"] = rpc.lookup_signals
              st["refresh_rpcs"] = rpc.refreshes
@@ -257,7 +258,18 @@
                  raise ValueError(f"adaptive lookup feedback missing on P{i}: {rpc.lookup_signals} successful signals")
              st["connected_peers"] = srv.connected_peers
              res = dict(st=st, tot=tot, loc=loc, ext=ext,
-@@ -1233,9 +1283,9 @@
+@@ -1225,7 +1276,9 @@
+             alpha=a.alpha, route="recorded" if recorded else "3p1d-prefix-pages",
+             route_why=router.why, route_sha256=route_digest.hexdigest(),
+             gpu=a.gpu, gpu_prefix_read=not a.disable_gpu_prefix_read, local_tokens=loc, external_tokens=ext, policy=a.policy,
+-            tp=a.tp, pool_gib=a.pool_gib, scale=a.scale, pool_shards=a.pool_shards,
++            tp=a.tp, dcp=(profile or {}).get("dcp"), replay_vllm=(profile or {}).get("replay_vllm"),
++            group_block_tokens=(profile or {}).get("group_block_tokens"),
++            gpu_kv_bytes_per_rank=(profile or {}).get("gpu_kv_bytes_per_rank"), pool_gib=a.pool_gib, scale=a.scale, pool_shards=a.pool_shards,
+             pool_devices=a.pool_devices, blockwise_alloc=a.blockwise_alloc,
+             rdma_byte_divisor=int(os.environ.get("PEGAFLOW_REPLAY_BYTE_DIVISOR", "1")), p=a.p, chunk=a.chunk,
+             requests=len(reqs), prompt_tok=tot,
+@@ -1233,9 +1286,9 @@
              total_pct=round(100 * (loc + ext) / tot, 2),
              model=(profile or {}).get("model", "Qwen3.5-4B"), page_tokens=BT,
              object_bytes=[ns.page_bytes * len(ns.layers) * ns.num_groups for ns in layout.namespaces],
@@ -272,7 +284,7 @@
              replay_seconds=drained-ready, per_node=stats,
 --- a/capacity_sweep.sh
 +++ b/capacity_sweep.sh
-@@ -4,25 +4,46 @@
+@@ -4,25 +4,50 @@
  root=${1:?output root}
  mkdir -p "$root"
  root=$(realpath "$root")
@@ -306,6 +318,10 @@
 +chunk=8192
 +max_seqs=8
 +if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
++    python=${K31_PYTHON:-../policy-study/k31-pro/runtime/vllm-0.35.0/bin/python}
++    [[ -x $python ]] || { echo "Set K31_PYTHON to the vLLM 0.35.0 interpreter" >&2; exit 2; }
++    python=$(realpath -s "$python")
++    export PATH="$(dirname "$python"):$PATH"
 +    profile_settings=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["gpu_blocks"], p["max_num_batched_tokens"], p["max_num_seqs"])' "$layout")
 +    read -r gpu_blocks chunk max_seqs <<< "$profile_settings"
 +    # The replay-only server uses one physical allocator byte per 512 logical bytes.
@@ -323,7 +339,7 @@
          --timing-profile ../research/timing-profile.json)
  case ${REPLAY_GPU_PREFIX_READ:-1} in
      0) common+=(--disable-gpu-prefix-read) ;;
-@@ -38,7 +59,7 @@
+@@ -38,7 +63,7 @@
      local d="$root/${policy}-$cap"
      local binary=$binaries/hybrid-prefix-eviction/pegaflow-server
      if [[ $policy == adaptive ]]; then tree=$adaptive; binary=$binaries/adaptive/pegaflow-server; fi
@@ -332,7 +348,7 @@
      local logical_bytes pool_gib
      if [[ $cap == *GB ]]; then
          logical_bytes=$(python3 -c 'from decimal import Decimal; import sys; print(int(Decimal(sys.argv[1]) * 10**9))' "${cap%GB}")
-@@ -65,7 +86,7 @@
+@@ -65,7 +90,7 @@
      fi
      mkdir "$d" || return 1
      local rc=0
@@ -341,11 +357,10 @@
          "$python" sim_conn.py "${common[@]}" "${flags[@]}" \
          --exe "$binary" --server-logs "$d" \
          --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \
-@@ -84,6 +105,15 @@
- elif [[ $# -ne 1 ]]; then
+@@ -85,6 +110,15 @@
      echo "usage: $0 OUTPUT [base|stride|adaptive GIB_PER_P]" >&2
      exit 2
-+fi
+ fi
 +if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
 +    idx=${REPLAY_PORT_SLOT:-0}
 +    for cap in 62.5 125 250 500 1000 2000; do
@@ -354,14 +369,31 @@
 +        idx=$((idx+2))
 +    done
 +    exit
- fi
++fi
  # Existing completed arms may have been run with a different default.
  python3 - "$root" "$gpu_blocks" "${REPLAY_GPU_PREFIX_READ:-1}" <<'PYTHON'
+ import json
 --- a/native_gpu.py
 +++ b/native_gpu.py
-@@ -71,21 +71,46 @@
+@@ -4,8 +4,7 @@
+ 
+ import torch
+ from vllm.v1.core.kv_cache_manager import KVCacheManager
+-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MLAAttentionSpec, MambaSpec
+-from vllm.v1.request import RequestStatus
++from vllm.v1.request import Request, RequestStatus
  
  
+ class PrefixLookupCache:
+@@ -70,22 +69,55 @@
+         return answer
+ 
+ 
++class ReplayRequest(SimpleNamespace):
++    # Reuse vLLM's own bound on reuse of the last prompt token.
++    get_max_cache_hit_length = getattr(Request, "get_max_cache_hit_length", None)
++
++
  class NativeGpu:
 -    def __init__(self, capacity, layout, page, max_model_len, chunk, kimi):
 -        groups = []
@@ -381,19 +413,20 @@
 +    def __init__(self, capacity, layout, page, max_model_len, chunk, kimi, *, native_config=None, profile=None):
 +        if native_config is not None:
 +            from vllm.v1.core.sched.scheduler import Scheduler
++            from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 +
 +            self.manager = KVCacheManager(native_config, max_model_len,
 +                scheduler_block_size=profile["scheduler_block_tokens"], hash_block_size=page,
-+                max_in_flight_tokens=chunk, dcp_world_size=profile["dcp"], use_eagle=True,
-+                num_prefill_lookahead=1)
-+            mamba = next(g.kv_cache_spec for g in native_config.kv_cache_groups if isinstance(g.kv_cache_spec, MambaSpec))
++                max_in_flight_tokens=chunk, dcp_world_size=profile["dcp"],
++                num_hash_lookahead_tokens=profile["num_hash_lookahead_tokens"])
++            mamba = next(g.manager_config.params for g in native_config.kv_cache_groups if g.manager_cls is MambaManager)
 +            split = SimpleNamespace(
 +                cache_config=SimpleNamespace(block_size=min(
-+                    g.kv_cache_spec.block_size for g in native_config.kv_cache_groups
-+                    if g.kv_cache_spec.prefix_cacheable)),
++                    g.block_size for g in native_config.kv_cache_groups
++                    if g.prefix_cacheable)),
 +                block_size=profile["scheduler_block_tokens"],
 +                scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
-+                max_num_scheduled_tokens=chunk, use_eagle_block_drop=True, hash_block_size=page,
++                max_num_scheduled_tokens=chunk, num_hash_lookahead_tokens=profile["num_hash_lookahead_tokens"], hash_block_size=page,
 +                mamba_partial_cache_hit=self.manager.coordinator.enable_partial_hash_hits,
 +                mamba_shared_prefix_checkpoint=self.manager.mamba_shared_prefix_checkpoint,
 +                mamba_prefill_checkpoint_alignment=mamba.prefill_checkpoint_alignment,
@@ -404,6 +437,8 @@
 +                return Scheduler._mamba_block_aligned_split(split, req, count)
 +            self.chunk_size = chunk_size
 +        else:
++            from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MLAAttentionSpec, MambaSpec
++
 +            groups = []
 +            for ns in sorted(layout.namespaces, key=lambda spec: spec.gid):
 +                if ns.group.kind == "checkpoint":
@@ -421,3 +456,12 @@
          self.capacity = capacity - 1
          self.lookup_cache = PrefixLookupCache(self.manager)
          self.pool = self.manager.block_pool
+@@ -105,7 +137,7 @@
+ 
+     @staticmethod
+     def request(rid, length, keys, *, skip_prefix_read=False):
+-        return SimpleNamespace(request_id=rid, num_tokens=length, num_prompt_tokens=length,
++        return ReplayRequest(request_id=rid, session_id=None, prefix_cache_hit_limit=0 if skip_prefix_read else None, num_tokens=length, num_prompt_tokens=length,
+                                num_computed_tokens=0, num_in_flight_tokens=0, num_preemptions=0,
+                                shared_prefix_boundary=0, skip_reading_prefix_cache=skip_prefix_read,
+                                block_hashes=[k.to_bytes(8, "little") + b"\x00" * 24 for k in keys],

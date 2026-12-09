@@ -1,11 +1,12 @@
 # Kimi hybrid-cache capacity replay
 
-New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The replay host and the serving build have different vLLM versions. Connector V2 gathers the 48 physical MLA/indexer spans into one registered slot per saving rank. The policy replay uses the standard five-group query planner, real peer fetches and a byte-exact 1/512 scale for host capacity and objects. GPU copy timing is modeled.
+New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The default Pro replay requires the vLLM 0.35.0 release. The B300 profile was recorded with serving build 0.34.0rc1.dev543+g6edadd88. Set `REPLAY_DCP=1` for TP8 without DCP. The native planner then reports five 1,408-token group spans and the V2 rank policy stores one copy of each replicated MLA/indexer page. In both arms the imported V2 scheduler filters external KDA saves at the joint boundary before pinning. Connector V2 gathers the 48 physical MLA/indexer spans into one registered slot per saving rank. The policy replay uses the standard five-group query planner, real peer fetches and a byte-exact 1/512 scale for host capacity and objects. GPU copy timing is modeled.
 
 Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Copy `pro_scheduler.py` into the replay directory. Copy `k31_layout.py`, `k31-prefill.json`, the pinned target's official `config.json` and the draft's `dspark-config.json` into `../research/k31-profile`. The layout verifier runs on the replay vLLM installation. Source data preparation runs on the archive host, using the official target tokenizer and vision processor.
 
 ```bash
-python k31_layout.py config.json dspark-config.json
+export K31_PYTHON=/absolute/path/to/vllm-0.35.0/bin/python
+"$K31_PYTHON" k31_layout.py ../research/k31-profile/k31-prefill.json
 python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR ../kimi-pro-text-inputs --text-only --workers 32
 # From the replay root, build with the connector source from this checkout.
 bash "$code/build-pro.sh"

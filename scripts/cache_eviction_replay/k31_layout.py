@@ -3,22 +3,37 @@
 import argparse
 import json
 import math
-from collections import Counter
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
-from vllm.v1.core.kv_cache_utils import (
+from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    kda_prefill_checkpoint_alignment,
+)
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.kv_cache_planning import (
     _get_packed_kv_cache_groups,
+    get_kv_cache_config_from_groups,
+)
+from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
     resolve_dcp_kv_block_size,
 )
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, MambaSpec, SlidingWindowSpec
-
-PROFILE = Path(__file__).with_name("k31-prefill.json")
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 
 def native_groups(profile, target, draft):
+    if version("vllm") != "0.35.0":
+        raise ValueError("K3.1 Pro replay requires vLLM 0.35.0")
     cfg = target["text_config"]
     linear = cfg["linear_attn_config"]
     tp = profile["tp"]
@@ -39,7 +54,7 @@ def native_groups(profile, target, draft):
         block_size=block,
         shapes=shapes,
         dtypes=(torch.float32, torch.float32),
-        mamba_cache_mode="align",
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
     mla = MLAAttentionSpec(
         block_size=block,
@@ -56,13 +71,26 @@ def native_groups(profile, target, draft):
         dtype=torch.uint8,
     )
     draft_cfg = draft["transformer_layer_config"]
-    window = SlidingWindowSpec(
+    window = AttentionSpec(
         block_size=block,
         num_kv_heads=draft_cfg["num_key_value_heads"] // tp,
         head_size=draft_cfg["head_dim"],
         dtype=getattr(torch, draft["dtype"]),
-        sliding_window=draft_cfg["sliding_window"],
         dcp_sharded=False,
+    )
+    # The B300 prefill log selects FlashKDA with FP32 recurrent state.
+    alignment = kda_prefill_checkpoint_alignment("flashkda")
+    kda = MambaManager.layer_config(
+        kda,
+        enable_prefix_caching=True,
+        num_speculative_blocks=profile["num_speculative_tokens"],
+        num_prefill_checkpoint_blocks=int(alignment is not None),
+        prefill_checkpoint_alignment=alignment,
+    )
+    mla = FullAttentionManager.layer_config(mla)
+    index = FullAttentionManager.layer_config(index)
+    window = SlidingWindowManager.layer_config(
+        window, sliding_window=draft_cfg["sliding_window"]
     )
     layers = {}
     full = set(linear["full_attn_layers"])
@@ -83,33 +111,29 @@ def native_groups(profile, target, draft):
         if layer != "sliding_attention":
             raise ValueError("Unrecognized draft attention pattern")
         layers[f"draft.{n}"] = window
-    layout = SimpleNamespace(is_block_outermost=True)
-    # Speculative conv storage and draft layers above affect geometry.
-    # This call verifies packing only, independent of downstream draft annotations.
-    config = SimpleNamespace(
-        speculative_config=None,
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
+    groups = _get_packed_kv_cache_groups(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
+            )
+        ),
+        layers,
     )
-    groups = _get_packed_kv_cache_groups(config, layers)
     if not groups:
-        raise ValueError("The native planner did not pack these cache groups")
-    spans = [resolve_dcp_kv_block_size(g.kv_cache_spec, profile["dcp"]) for g in groups]
-    pages = sorted({s.page_size_bytes for s in layers.values()})
+        raise ValueError("The native planner did not pack the five B300 groups")
+    spans = [resolve_dcp_kv_block_size(g, profile["dcp"]) for g in groups]
+    pages = sorted({lc.spec.page_size_bytes for lc in layers.values()})
     if (
         spans != profile["group_block_tokens"]
-        or math.lcm(*spans) != profile["scheduler_block_tokens"]
         or pages != profile["layer_page_bytes_per_rank"]
     ):
         raise ValueError(
-            f"Native plan differs from prefill registration: {spans=} {pages=}"
+            f"Native plan differs from requested geometry: {spans=} {pages=}"
         )
     return groups
 
 
 def runtime_config(profile, directory):
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-    from vllm.v1.kv_cache_layout import KVCacheLayout
-
     groups = native_groups(
         profile,
         json.loads((directory / "config.json").read_text()),
@@ -118,75 +142,105 @@ def runtime_config(profile, directory):
     cfg = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
-            num_gpu_blocks_override=profile["gpu_blocks"],
             prefix_cache_retention_interval=0,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
-    config = get_kv_cache_config_from_groups(cfg, groups, 0)
+    config = get_kv_cache_config_from_groups(cfg, groups, profile["gpu_blocks"])
     config.hash_block_size = profile["prefix_match_unit"]
     config.kv_cache_layout = profile["kv_cache_layout"]
     return config
 
 
-def connector_profile(profile, directory):
-    from pegaflow.connector_v2.layout import Parallel, build_layout
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+def replay_namespaces(config, profile):
+    """Map native 0.35 manager policies and tensor placements to replay slots."""
+    from pegaflow.connector_v2 import semantics as sem
+    from pegaflow.connector_v2.layout import Parallel, _content, _roles
 
+    par = Parallel(tp_size=profile["tp"], dcp_size=profile["dcp"])
+    slots = {name: t.layer_stride for t in config.kv_cache_tensors for name in t.layers}
+    kinds = {
+        FullAttentionManager: sem.FULL,
+        MambaManager: sem.CHECKPOINT,
+        SlidingWindowManager: sem.WINDOW,
+    }
+    namespaces = []
+    for gid in config.prefix_cacheable_group_ids:
+        group = config.kv_cache_groups[gid]
+        specs = group.kv_cache_specs
+        span = resolve_dcp_kv_block_size(group, par.dcp_size)
+        kind = kinds[group.manager_cls]
+        contents = {_content(spec, par, gid, None) for spec in specs.values()}
+        if len(contents) != 1 or any(
+            slots[n] != spec.page_size_bytes for n, spec in specs.items()
+        ):
+            raise ValueError(f"Invalid rank split or BLHNC placement for group {gid}")
+        roles = _roles(contents.pop(), (0,) * par.world_size)
+        layers = tuple(specs)
+        sizes = {slots[n] for n in layers}
+        if len(sizes) == 1:
+            page_bytes = sizes.pop()
+        else:
+            # Same compound-slot representation as the mixed-width V2 worker.
+            page_bytes = sum(slots[n] for n in layers)
+            layers = (min(layers),)
+        namespaces.append(
+            dict(
+                gid=gid,
+                kind=kind,
+                block_tokens=span,
+                window_tokens=group.sliding_window_reach,
+                hash_scale=span // config.hash_block_size,
+                layers=layers,
+                page_bytes=page_bytes,
+                num_groups=sum(save for _, save in roles),
+                roles=roles,
+            )
+        )
+    return sorted(namespaces, key=lambda ns: ns["kind"] != sem.FULL)
+
+
+def connector_profile(profile, directory, dcp=None):
+    # Validate the native workers against the recorded reference first. DCP
+    # changes logical token spans, while physical tensor sizes stay per rank.
     config = runtime_config(profile, directory)
-    parallel = Parallel(tp_size=profile["tp"], dcp_size=profile["dcp"])
-    ident = {"model": profile["model"]}
-    plan = build_layout(config, parallel, ident)
-    native_config = generate_scheduler_kv_cache_config([config])
-    if build_layout(native_config, parallel, ident) != plan:
+    dcp = profile["dcp"] if dcp is None else dcp
+    if dcp not in (1, profile["tp"]):
+        raise ValueError("Use DCP1 or DCP8 for the TP8 comparison")
+    spans = [resolve_dcp_kv_block_size(g, dcp) for g in config.kv_cache_groups]
+    profile = {**profile, "dcp": dcp, "group_block_tokens": spans}
+    groups = replay_namespaces(config, profile)
+    native = generate_scheduler_kv_cache_config([config])
+    if replay_namespaces(native, profile) != groups:
         raise ValueError("Worker and scheduler disagree on namespace registration")
+    speculator = DSparkSpeculatorConfig(
+        SimpleNamespace(num_speculative_tokens=profile["num_speculative_tokens"])
+    )
+    if speculator.num_hash_lookahead_tokens:
+        raise ValueError("Trace keys cover the page through its last token only")
+    # BLHNC groups alias one allocation. Every tensor reports that allocation's size.
+    allocations = {t.size for t in config.kv_cache_tensors}
+    if len(allocations) != 1:
+        raise ValueError("Expected one shared BLHNC allocation per rank")
     return {
         **profile,
-        "block_tokens": profile["prefix_match_unit"],
-        "groups": [
-            dict(
-                gid=ns.gid,
-                kind=ns.group.kind,
-                block_tokens=ns.group.block_tokens,
-                window_tokens=ns.group.window_tokens,
-                hash_scale=ns.hash_scale,
-                layers=ns.layers,
-                page_bytes=ns.page_bytes,
-                num_groups=ns.num_groups,
-                roles=ns.roles,
-            )
-            for ns in plan.namespaces
-        ],
-    }, native_config
+        "groups": groups,
+        "block_tokens": config.hash_block_size,
+        "scheduler_block_tokens": math.lcm(*(g["block_tokens"] for g in groups)),
+        "gpu_kv_bytes_per_rank": allocations.pop(),
+        "num_hash_lookahead_tokens": speculator.num_hash_lookahead_tokens,
+        "replay_vllm": version("vllm"),
+    }, native
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target_config", type=Path)
-    parser.add_argument("draft_config", type=Path)
+    parser.add_argument("profile", type=Path)
     args = parser.parse_args()
-    profile = json.loads(PROFILE.read_text())
-    groups = native_groups(
-        profile,
-        json.loads(args.target_config.read_text()),
-        json.loads(args.draft_config.read_text()),
+    profile, _ = connector_profile(
+        json.loads(args.profile.read_text()), args.profile.parent
     )
-    print(
-        json.dumps(
-            [
-                dict(
-                    gid=i,
-                    block_tokens=profile["group_block_tokens"][i],
-                    layers=dict(
-                        Counter(name.split(".")[0] for name in group.layer_names)
-                    ),
-                    page_bytes_per_rank=group.kv_cache_spec.page_size_bytes,
-                )
-                for i, group in enumerate(groups)
-            ],
-            indent=2,
-        )
-    )
+    print(json.dumps(profile, indent=2))
 
 
 if __name__ == "__main__":
