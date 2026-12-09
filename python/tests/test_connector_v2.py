@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -517,12 +518,49 @@ class _Rpc:
         self.saved.append(writes)
 
     def load_objects(self, instance_id, device_id, shm, objects, leases):
+        self.loaded_objects = objects
         self.loaded.append((len(objects), sorted(leases)))
 
 
 class _Ready:
     def synchronize(self):
         pass
+
+
+def test_mixed_pages_survive_scheduler_spec_collapse_and_round_trip():
+    mla, index = MLAAttentionSpec(4, 64), MLAAttentionSpec(4, 16)
+    group = _Group(["mla", "index"], SimpleNamespace(kv_cache_specs={"index": index, "mla": mla}))
+    cfg = _Config(
+        [group],
+        kv_cache_tensors=[
+            SimpleNamespace(layers=["mla"], layer_stride=64),
+            SimpleNamespace(layers=["index"], layer_stride=16),
+        ],
+    )
+    cfg.kv_cache_layout = "BLHNC"
+    layout = build_layout(cfg, Parallel(), {})
+    group.kv_cache_spec = index
+    assert build_layout(cfg, Parallel(), {}) == layout
+    (ns,) = layout.namespaces
+    assert ns.packed_spans == (("index", 16), ("mla", 64))
+    assert ns.role(0)["slice_bytes"] == 80
+    assert len(ns.role(0)["layer_names"]) == 1
+    rpc = _Rpc()
+    w = Worker(layout, rpc, "inst", 0, 0, lambda: _State(1), _Ready)
+    views = {"mla": Region(b"h" * 64, 4096, 320), "index": Region(b"h" * 64, 4096, 8)}
+    strides = {"mla": 256, "index": 128}
+    try:
+        with pytest.raises(Unsupported, match="layer index has no KV cache"):
+            w.register({"mla": views["mla"]}, strides, lambda t: t)
+        w.register(views, strides, lambda t: t)
+        blocks = [(0, b"k" * 32, 2)]
+        w.save(StepPlan(step=1, saves=blocks))
+        w.start(StepPlan(loads=[LoadPlan("r", [b"lease"], blocks)]))
+        assert w.poll() == ({"r"}, set())
+    finally:
+        w.shutdown()
+    assert rpc.loaded_objects == rpc.saved[0]
+    assert struct.unpack("<4Q", rpc.loaded_objects[0][2]) == (264, 16, 832, 64)
 
 
 def test_worker_registers_one_region_and_packs_spans():

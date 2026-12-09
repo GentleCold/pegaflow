@@ -62,9 +62,12 @@ class NsSpec:
     hash_scale: int  # group block_size // vLLM hash_block_size
     layers: tuple[str, ...]
     namespace: bytes  # 32-byte digest
-    page_bytes: int  # one rank's bytes of one layer of one block: one slot
+    page_bytes: int  # bytes per registered slot on one saving rank
     num_groups: int  # slot groups of an object: one per (part, socket)
     roles: tuple[tuple[int, bool], ...]  # (group, save) of each world rank
+
+    # Physical spans of one compound slot, sorted by layer name on every rank.
+    packed_spans: tuple[tuple[str, int], ...] = ()
 
     def keys(self, block_hashes: Sequence[bytes]) -> list[bytes]:
         """32-byte object prefixes of this group's blocks."""
@@ -214,6 +217,14 @@ def build_layout(
     gids = getattr(kv_cache_config, "prefix_cacheable_group_ids", None)
     if gids is None:
         gids = range(len(kv_cache_config.kv_cache_groups))
+    # vLLM collapses UniformTypeKVCacheSpecs to one representative on the
+    # scheduler. BLHNC tensor placement retains the actual per-layer page sizes.
+    placed_pages = {
+        name: tensor.layer_stride
+        for tensor in getattr(kv_cache_config, "kv_cache_tensors", ())
+        if getattr(kv_cache_config, "kv_cache_layout", None) == "BLHNC"
+        for name in tensor.layers
+    }
     found = []
     for gid in gids:
         kv_group = kv_cache_config.kv_cache_groups[gid]
@@ -222,28 +233,52 @@ def build_layout(
         if not specs:
             continue
         groups = {_kind(s, gid, par.dcp_size) for s in specs}
-        pages = {int(s.page_size_bytes) for s in specs}
+        sizes = tuple(
+            placed_pages.get(name, int(s.page_size_bytes))
+            for name, s in zip(layers, specs, strict=True)
+        )
+        if getattr(kv_group.kv_cache_spec, "kv_cache_specs", None) and any(
+            size != spec.page_size_bytes for size, spec in zip(sizes, specs, strict=True)
+        ):
+            raise Unsupported(f"group {gid}: BLHNC placement differs from per-layer page sizes")
+        pages = set(sizes)
+        per_layer = getattr(kv_group.kv_cache_spec, "kv_cache_specs", None)
+        representative = next(iter(per_layer.values())) if per_layer else kv_group.kv_cache_spec
+        spec_doc = _spec_doc(representative if placed_pages else kv_group.kv_cache_spec)
         contents = {_content(s, par, gid, kv_heads) for s in specs}
-        if len(groups) != 1 or len(pages) != 1 or len(contents) != 1:
-            raise Unsupported(f"group {gid}: layers differ in kind, page size or rank split")
-        (group,), (page,), (content,) = groups, pages, contents
+        if len(groups) != 1 or len(contents) != 1:
+            raise Unsupported(f"group {gid}: layers differ in kind or rank split")
+        (group,), (content,) = groups, contents
+        packed_spans = ()
+        if len(pages) == 1:
+            (page,) = pages
+        else:
+            # Register one RPC slot per rank. Its spans gather all physical
+            # layers, which need not be contiguous or have the same stride.
+            if not all(name in placed_pages for name in layers):
+                raise Unsupported(f"group {gid}: mixed page sizes need BLHNC tensor placement")
+            packed_spans = tuple(sorted(zip(layers, sizes, strict=True)))
+            layers = (packed_spans[0][0],)
+            page = sum(size for _, size in packed_spans)
         bt = group.block_tokens
         hbs = hash_bs or bt
         if bt % hbs:
             raise Unsupported(f"group {gid}: block_size {bt} is not a multiple of hash {hbs}")
-        found.append((gid, kv_group, layers, group, page, content, bt // hbs))
+        found.append((gid, spec_doc, layers, group, page, content, bt // hbs, packed_spans))
     sockets = par.sockets or (0,) * par.world_size
     out: list[NsSpec] = []
-    for gid, kv_group, layers, group, page, content, hash_scale in found:
+    for gid, spec_doc, layers, group, page, content, hash_scale, packed_spans in found:
         roles = _roles(content, sockets)
-        # Content only: nothing here depends on TP, PCP or DCP.
+        # The collapsed scheduler spec and worker must identify the same bytes.
         doc = {
             **identity,
             "gid": gid,
-            "spec": _spec_doc(kv_group.kv_cache_spec),
+            "spec": spec_doc,
             "kind": [group.kind, group.block_tokens, group.window_tokens],
             "kv_cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
         }
+        if packed_spans:
+            doc["packed_spans"] = packed_spans
         blob = json.dumps(doc, sort_keys=True, default=str).encode()
         out.append(
             NsSpec(
@@ -255,6 +290,7 @@ def build_layout(
                 page_bytes=page,
                 num_groups=max(g for g, _ in roles) + 1,
                 roles=roles,
+                packed_spans=packed_spans,
             )
         )
     out.sort(key=lambda ns: ns.group.kind != sem.FULL)
