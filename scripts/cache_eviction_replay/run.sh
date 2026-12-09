@@ -29,7 +29,22 @@ case $arm in
     *) exit 2 ;;
 esac
 case $trace in
-    kimi) export REPLAY_LIMIT=10014 ;;
+    kimi)
+        if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
+            export REPLAY_LIMIT=10014
+        else
+            export K31_INPUT_DIR=${K31_INPUT_DIR:-../kimi-pro-text-inputs}
+            REPLAY_LIMIT=$(python3 - "$K31_INPUT_DIR/drive.jsonl" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    print(sum(json.loads(line)["t0"] < 900 for line in stream))
+PY
+            )
+            export REPLAY_LIMIT
+        fi
+        ;;
     agentx)
         export REPLAY_LIMIT=3956
         if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then

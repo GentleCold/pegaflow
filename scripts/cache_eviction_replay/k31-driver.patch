@@ -39,7 +39,7 @@
 +    drive=${K3_DRIVE_DIR:-/ppio/k3/full}
 +else
 +    layout=${K31_PROFILE_DIR:-../research/k31-profile}/k31-prefill.json
-+    inputs=${K31_INPUT_DIR:-../kimi-pro-inputs}
++    inputs=${K31_INPUT_DIR:-../kimi-pro-text-inputs}
 +    drive=$inputs
 +fi
  python=/root/kexi/pegaflow/python/.venv/bin/python

@@ -6,11 +6,15 @@ Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Co
 
 ```bash
 python k31_layout.py config.json dspark-config.json
-python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR PRO_INPUT_DIR --media-manifest verified-images.json
-K31_INPUT_DIR=/path/to/PRO_INPUT_DIR bash "$code/run.sh" base kimi 125 old 130
+python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR ../kimi-pro-text-inputs --text-only --workers 32
+bash "$code/run.sh" base kimi 125 old 130
 ```
 
-Place `k31-prefill.json` beside both Python tools. The optional image manifest maps the SHA-256 of each exact URL string to its original width, height and stable media_id. Supply the same ID for verified aliases. For inline images the default ID is the SHA-256 of the upload bytes. Missing image metadata stops the export. The exporter joins by original request ID and aligns the timing rows, writes both prompt lengths and page keys from the same tokens, and copies the completion schedule.
+Place `k31-prefill.json` beside both Python tools. The Kimi policy run defaults to the text-only input. A request is eligible when its entire supplied message history contains only text. The exporter preserves its original session and turn IDs, arrival time and completion time. The short run selects arrivals before second 900 of the original capture. Score arrivals from second 180. Both warm-up and scoring use only the selected requests.
+
+For a mixed-input experiment, omit `--text-only`, export to a separate directory and set `K31_INPUT_DIR` to that directory in the replay. The optional image manifest maps the SHA-256 of each exact URL string to its original width, height and stable media_id. Supply the same ID for verified aliases. For inline images the default ID is the SHA-256 of the upload bytes. The exporter joins by original request ID, writes both prompt lengths and page keys from the same tokens, and preserves the completion schedule.
+
+For an archive with expired image URLs, add `--simulate-missing-images 840 588 --workers 32` to the export command. The Pro processor gives this assumed resolution 630 visual tokens per unresolved image. These deterministic tokens occupy the image's original place in the prompt. Tool images share an identity across turns when their session, tool call ID and image ordinal match. Other unresolved images use the exact reference. Verified image records take precedence. The output `input-profile.json` records the assumed dimensions, simulated reference count and token totals. Omitting the simulation flag requires all image references to resolve.
 
 ## Historical Kimi-K3 tight-pool replay
 
