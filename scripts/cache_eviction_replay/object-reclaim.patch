@@ -1,0 +1,112 @@
+--- a/pegaflow-core/src/objects.rs
++++ b/pegaflow-core/src/objects.rs
+@@ -931,8 +931,8 @@
+             return Ok(());
+         }
+ 
+-        // Like KV saves: SSD-aligned slots when SSD is on, and one allocation
+-        // per (namespace, layer) across this save's objects unless blockwise.
++        // Each saver owns one allocation per object. Evicting an object can
++        // release its memory independently of other objects in the same save.
+         let pad = self.storage.is_ssd_enabled();
+         let stride = |n: u64| {
+             if pad {
+@@ -941,42 +941,39 @@
+                 n
+             }
+         };
+-        let mut by_layer: BTreeMap<([u8; 32], usize), Vec<usize>> = BTreeMap::new();
++        let mut by_namespace = BTreeMap::<[u8; 32], Vec<usize>>::new();
+         for &i in &todo {
+-            for l in 0..shapes[i].layers {
+-                by_layer
+-                    .entry((writes[i].key.namespace, l))
+-                    .or_default()
+-                    .push(i);
+-            }
++            by_namespace
++                .entry(writes[i].key.namespace)
++                .or_default()
++                .push(i);
+         }
+         let numa = Some(device.numa);
+-        let blockwise = self.storage.blockwise_alloc();
+         let mut keep: Vec<Arc<PinnedAllocation>> = Vec::new();
+         // Pinned base and allocation of each (write, layer) slot.
+         let mut slots: HashMap<(usize, usize), (MappedPinnedPtr, usize)> = HashMap::new();
+         type Layers = BTreeMap<usize, RawSaveLayer>;
+         let mut batches: BTreeMap<[u8; 32], (usize, Layers)> = BTreeMap::new();
+         let mut padded = 0u64;
+-        for ((ns, layer), list) in &by_layer {
+-            let len = shapes[list[0]].slice_bytes;
++        for (ns, list) in &by_namespace {
++            let shape = &shapes[list[0]];
++            let len = shape.slice_bytes;
+             let slot_len = stride(len);
+-            let groups: Vec<&[usize]> = if blockwise {
+-                list.chunks(1).collect()
+-            } else {
+-                vec![&list[..]]
+-            };
+-            for group in groups {
+-                let total = slot_len * group.len() as u64;
+-                let alloc = NonZeroU64::new(total)
+-                    .and_then(|n| self.storage.allocate(n, numa))
+-                    .ok_or_else(|| {
+-                        EngineError::Storage(format!(
+-                            "pinned pool exhausted while allocating {total} bytes of object layer {layer}"
+-                        ))
+-                    })?;
+-                for (j, &i) in group.iter().enumerate() {
+-                    let base = alloc.mapped_ptr().add(j * slot_len as usize);
++            let total = slot_len
++                .checked_mul(shape.layers as u64)
++                .and_then(NonZeroU64::new)
++                .ok_or_else(|| EngineError::InvalidArgument("invalid object allocation size".into()))?;
++            let allocations = self
++                .storage
++                .allocate_many(total, list.len(), numa)
++                .ok_or_else(|| {
++                    EngineError::Storage(format!(
++                        "pinned pool exhausted while allocating {total} bytes per object"
++                    ))
++                })?;
++            for (&i, alloc) in list.iter().zip(allocations) {
++                for layer in 0..shape.layers {
++                    let base = alloc.mapped_ptr_at(layer * slot_len as usize, slot_len as usize);
+                     if slot_len > len {
+                         // SAFETY: the allocation holds `slot_len` bytes at
+                         // `base`, and nothing else uses them yet. Zero the SSD
+@@ -991,16 +988,15 @@
+                         }
+                     }
+                     if !self.noop_copies() {
+-                        slots.insert((i, *layer), (base, Arc::as_ptr(&alloc) as usize));
++                        slots.insert((i, layer), (base, Arc::as_ptr(&alloc) as usize));
+                     }
+-                    let shape = &shapes[i];
+                     let saved = batches
+                         .entry(*ns)
+                         .or_insert_with(|| (shape.total_slots(), Layers::new()))
+                         .1
+-                        .entry(*layer)
++                        .entry(layer)
+                         .or_insert_with(|| RawSaveLayer {
+-                            slot_id: shape.slot(*layer, roles[i].group),
++                            slot_id: shape.slot(layer, roles[i].group),
+                             padded_block_size: slot_len as usize,
+                             blocks: Vec::new(),
+                             block_hashes: Vec::new(),
+--- a/pegaflow-core/src/storage/mod.rs
++++ b/pegaflow-core/src/storage/mod.rs
+@@ -609,8 +609,9 @@
+                     .and_then(|s| s.parse::<u64>().ok())
+                     .unwrap_or(1)
+                     .max(1);
++                let byte_cap = ((4_u64 << 30) / divisor).min(required_bytes - largest_free);
+                 self.read_cache
+-                    .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, (4_u64 << 30) / divisor)
++                    .remove_lru_batch_bounded(RECLAIM_BATCH_SIZE, byte_cap)
+             };
+ 
+             if evicted.is_empty() {

@@ -28,7 +28,7 @@ Arguments are policy (`base`, `single`, `split`), trace, decimal GB/P, treatment
 
 ## External-only measurements
 
-Run the standard three arms with `REPLAY_GPU_PREFIX_READ=0` set for both `run.sh` and `byte_demand.py`. Use `1` (the default) for the paired control. The driver maps zero to `--disable-gpu-prefix-read` and sets the native request's `skip_reading_prefix_cache` before its first lookup. Each active request still has the same GPU block budget, external connector keys, checkpoint offers and lease-based loads. A missed external prefix is recomputed. The server and router continue to process the original page keys.
+Current policy comparisons enable GPU prefix reads (`REPLAY_GPU_PREFIX_READ=1`, the default) in both the replay and the audit. Set `REPLAY_GPU_PREFIX_READ=0` for both commands only to reproduce the historical external-only attribution. The driver maps zero to `--disable-gpu-prefix-read` and sets the native request's `skip_reading_prefix_cache` before its first lookup. Each active request still has the same GPU block budget, external connector keys, checkpoint offers and lease-based loads. A missed external prefix is recomputed. The server and router continue to process the original page keys.
 
 The driver records `gpu_prefix_read` in the result. For an external-only run the audit requires zero local tokens both per request and in the final counters and verifies transport and tier attribution. Historical results before the flag existed used GPU prefix reads. Match the per-trace route digest, warm-up boundary and scored token denominator when comparing the switch. The finite-capacity serial reference for this condition keeps cross-request state in host pools only.
 
@@ -44,3 +44,15 @@ The table uses the historical 4,429-block GPU budget. Percentages are scored pro
 | AgentX | 250 | 81.51% | 87.24% | 88.05% | +0.80 |
 
 Across the two cold runs, the 125 GB/P single pool gains 0.54–0.93 percentage points over the matched LRU on Kimi and 1.05–1.57 on AgentX. At 250 GB/P it loses 0.80–0.88 points on Kimi and gains 0.61–0.80 on AgentX. The random split trails the matched LRU in all eight comparisons. The measurements use isolated replay servers with physical RDMA and a simulated GPU scheduler. The production connector has its own RPC entry point.
+
+## Independent object reclamation experiment
+
+`object-reclaim.patch` applies to a fresh single-pool replay source after `checkpoint-query.patch` and `single-reclaim.patch`. Build this source into a separate binary directory and use the same capacity sweep, `stride` policy, 1,925 GPU blocks and GPU prefix reads as the existing single-pool control. The build in `policy-study/gpu-reuse-ranking-v1/integration/canonical` follows this sequence.
+
+The patch uses `allocate_many` for RPC V2 saves. Each saving rank puts all layers of one object in an independently releasable pinned allocation. During byte-bounded pressure eviction the next batch is capped by the current contiguous allocation deficit and the existing 4 GiB logical maximum. The allocator checks its largest available span after each batch. The study compares ordinary batched GPU transfers and preserves per-object RDMA source demotion. It measures actual restored tokens independently of physical copy latency.
+
+## Branch suffix retention experiment
+
+Apply `branch-priority.patch` after `object-reclaim.patch` in a separate copy of the canonical single-pool replay source. Both sides of this experiment use independent object allocation and deficit-bounded reclamation. Use the same GPU-enabled `stride` workload, process count, routing and byte budgets. The patch needs no runtime policy flag.
+
+At completion, use the existing per-P path history. If the deepest previously seen page already had a child and this path continues into an unseen suffix, give its MLA pages and selected complete checkpoint positions lower retention priority. Seeing the path again promotes eligible entries. Source copies demoted by transfer or peer hints remain reclaimable. Extending a previously childless tip uses ordinary retention. The regression test exercises extension, first divergence, repeat and source demotion across MLA and three checkpoint namespaces.

@@ -1,0 +1,173 @@
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -106,8 +106,10 @@
+ }
+ 
+ impl PrefixHistory {
+-    /// Return offsets on this path where this P has observed distinct children.
+-    fn observe(&mut self, full: &PrefixBlockGroup) -> HashSet<usize> {
++    /// Record the completed path and return forks, its deepest seen page, and whether that page had a child.
++    fn observe(&mut self, full: &PrefixBlockGroup) -> (HashSet<usize>, usize, bool) {
++        let mut shared = 0;
++        let mut had_child = false;
+         let mut forks = HashSet::new();
+         for (index, key) in full.keys.iter().enumerate() {
+             let depth = index + 1;
+@@ -122,6 +124,8 @@
+                 );
+                 continue;
+             };
++            shared = depth;
++            had_child = page.first_child.is_some();
+             if let Some(next) = next {
+                 if let Some(child) = &page.first_child {
+                     page.fork |= child != &next.hash;
+@@ -133,7 +137,7 @@
+                 forks.insert(depth * full.block_tokens);
+             }
+         }
+-        forks
++        (forks, shared, had_child)
+     }
+ }
+ 
+@@ -387,7 +391,7 @@
+             min_token_span(groups).map_or(0, |m| full_bound.map_or(m, |f| m.min(f)))
+         };
+ 
+-        let forks = match full_groups {
++        let (forks, shared, had_child) = match full_groups {
+             [full]
+                 if keep_step_tokens > 0
+                     && !checkpoint_groups.is_empty()
+@@ -395,7 +399,7 @@
+             {
+                 self.prefix_history.lock().observe(full)
+             }
+-            _ => HashSet::new(),
++            _ => (HashSet::new(), 0, false),
+         };
+         let mut keep_anchors_asc = Vec::new();
+         let mut drop_ckpt_asc = Vec::new();
+@@ -434,6 +438,29 @@
+             );
+         }
+ 
++        let mut new_branch_keys = HashSet::new();
++        let mut repeated_keys = HashSet::new();
++        if let [full] = full_groups
++            && keep_step_tokens > 0
++            && !checkpoint_groups.is_empty()
++            && window_groups.is_empty()
++        {
++            let new_branch = had_child && shared < full.keys.len();
++            repeated_keys.extend(&full.keys[..shared]);
++            if new_branch {
++                new_branch_keys.extend(&full.keys[shared..]);
++            }
++            for &t in &keep_anchors_asc {
++                let keys = checkpoint_groups
++                    .iter()
++                    .map(|g| &g.keys[t / g.block_tokens - 1]);
++                if t <= shared * full.block_tokens {
++                    repeated_keys.extend(keys);
++                } else if new_branch {
++                    new_branch_keys.extend(keys);
++                }
++            }
++        }
+         let refresh_order = build_refresh_order(
+             full_groups,
+             checkpoint_groups,
+@@ -441,17 +468,27 @@
+             &keep_anchors_asc,
+             &forks,
+         );
++        let mut total_demoted = 0usize;
+         for chunk in refresh_order.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+             let mut inner = self.inner.lock();
+             let mut promoted = Promoted::default();
++            let mut demoted = Demoted::default();
+             for &(key, promote_tip) in chunk {
+-                if promote_tip {
++                if new_branch_keys.contains(key) {
++                    demoted.add(mark_reclaimable_with_generation(
++                        &mut inner,
++                        key,
++                        None,
++                        DemotionReason::PrefixEviction,
++                    ));
++                } else if promote_tip || repeated_keys.contains(key) {
+                     promoted.add(touch_or_promote_prefix_evicted(&mut inner, key));
+                 } else {
+                     touch_in_class(&mut inner, key);
+                 }
+             }
+             promoted.record();
++            total_demoted += demoted.record(DemotionReason::PrefixEviction);
+         }
+ 
+         let demote_items = build_demote_items(
+@@ -460,7 +497,6 @@
+             window_groups,
+             &drop_win_blocks,
+         );
+-        let mut total_demoted = 0usize;
+         for chunk in demote_items.chunks(REFRESH_LOCK_CHUNK_SIZE) {
+             let mut inner = self.inner.lock();
+             let mut moved = Demoted::default();
+@@ -1843,6 +1879,54 @@
+     }
+ 
+     #[test]
++    fn new_branch_has_lower_priority_until_reused_except_for_transferred_copies() {
++        let cache = make_cache();
++        let observe = |ids: &[u8]| {
++            let groups: Vec<_> = ["mla", "k1", "k2", "k3"]
++                .into_iter()
++                .map(|ns| PrefixBlockGroup {
++                    keys: ids
++                        .iter()
++                        .map(|&id| BlockKey::new(ns.into(), vec![id]))
++                        .collect(),
++                    block_tokens: 1,
++                    window_tokens: 0,
++                })
++                .collect();
++            cache.batch_insert(
++                groups
++                    .iter()
++                    .flat_map(|g| &g.keys)
++                    .cloned()
++                    .map(|key| (key, make_block()))
++                    .collect(),
++            );
++            cache.refresh_prefix(&groups[..1], &groups[1..], &[], 4);
++        };
++        observe(&[1, 2]);
++        observe(&[1, 2, 3]);
++        assert_class(
++            &cache,
++            &BlockKey::new("k1".into(), vec![3]),
++            ResidentClass::Retained,
++        );
++        observe(&[1, 2, 4]);
++        let tip: Vec<_> = ["mla", "k1", "k2", "k3"]
++            .into_iter()
++            .map(|ns| BlockKey::new(ns.into(), vec![4]))
++            .collect();
++        for key in &tip {
++            assert_class(&cache, key, ResidentClass::Reclaimable);
++        }
++        cache.mark_reclaimable_keys(&tip[..1], DemotionReason::TransferRelease);
++        observe(&[1, 2, 4]);
++        assert_class(&cache, &tip[0], ResidentClass::Reclaimable);
++        for key in &tip[1..] {
++            assert_class(&cache, key, ResidentClass::Retained);
++        }
++    }
++
++    #[test]
+     fn hybrid_history_remembers_forks_and_resets_on_cleanup() {
+         let cache = make_cache();
+         let path = |namespace: &str, ids: &[u8]| PrefixBlockGroup {
