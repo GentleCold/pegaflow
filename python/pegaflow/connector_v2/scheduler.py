@@ -172,6 +172,7 @@ class Scheduler:
         self._pending_refresh_count = 0
         self._dropped_refreshes = 0
         self._reported_pinned: int | None = None
+        self._resume_step = sem.step_of(layout.groups)
         self._has_checkpoint = any(ns.group.kind == sem.CHECKPOINT for ns in layout.namespaces)
         self._keep_step_tokens = compute_keep_step_tokens(layout, eviction_alpha)
         self._prefetching: dict[str, float] = {}  # req id -> first Loading answer
@@ -553,12 +554,12 @@ class Scheduler:
                 continue
             for gid, block_id, boundary in states:
                 i = by_gid.get(gid)
-                if i is None or block_id == 0:
+                if i is None or block_id == 0 or boundary <= 0 or boundary % self._resume_step:
                     continue
                 bt = nss[i].group.block_tokens
                 keys = nss[i].keys(rec.request.block_hashes)
                 b = boundary // bt - 1
-                if boundary % bt == 0 and 0 <= b < len(keys):
+                if b < len(keys):
                     saves.append((i, keys[b], block_id))
                     rec.last_save_step = step
         if saves:
