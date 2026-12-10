@@ -53,7 +53,7 @@ def build(a, profile, kv, conn, nodes):
         cache_config=NS(
             enable_prefix_caching=True,
             num_gpu_blocks=a.gpu,
-            enable_mamba_shared_prefix_checkpoint=True,
+            enable_mamba_shared_prefix_checkpoint=False,
             block_size=min(
                 g.block_size for g in kv.kv_cache_groups if g.prefix_cacheable
             ),
