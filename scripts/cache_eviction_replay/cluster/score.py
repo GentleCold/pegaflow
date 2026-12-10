@@ -7,7 +7,7 @@ import json
 import struct
 from collections import Counter
 from statistics import mean
-from matrix import DATA, inputs
+from matrix import DATA, GPU_KV_BYTES_PER_RANK, inputs
 from pathlib import Path
 
 
@@ -142,7 +142,14 @@ def score(out, model, trace, arm, cap, ref):
         d["page_tokens"],
         d["blockwise_alloc"],
     ) == (split, not split, replicas, 8, bt, False)
-    assert d["gpu"] == (1925 if model == "k3" else 1231) and (d["dcp"] or 1) == 1
+    block_bytes = 21_233_664 if model == "k3" else 21_762_048
+    assert d["gpu"] == GPU_KV_BYTES_PER_RANK // block_bytes
+    assert d["gpu_kv_bytes_per_rank"] == d["gpu"] * block_bytes
+    assert d["dcp"] == 1 and d["replay_vllm"] == "0.35.0"
+    assert d["group_block_tokens"] == [bt] * (4 if model == "k3" else 5)
+    assert d["chunk"] == 16384
+    if model == "k3" or "max_num_seqs" in d:
+        assert d["max_num_seqs"] == 32
     assert abs(d["pool_gib"] * 2**30 - float(cap) * 1e9) < 1
     assert d["policy"] == ("stride" if arm == "C" else "base")
     assert len(d["gauges"]) == (2 if split else 8)
@@ -219,6 +226,11 @@ def score(out, model, trace, arm, cap, ref):
         trace=trace,
         arm=arm,
         capacity_gb=float(cap),
+        gpu_blocks=d["gpu"],
+        gpu_kv_bytes_per_rank=d["gpu_kv_bytes_per_rank"],
+        replay_vllm=d["replay_vllm"],
+        max_num_batched_tokens=d["chunk"],
+        max_num_seqs=d.get("max_num_seqs"),
         requests=len(seen),
         input_tokens=ref.tokens,
         gpu=gpu,

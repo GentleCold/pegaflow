@@ -901,6 +901,12 @@ def run(resources):
             )
         except layout_mod.Unsupported as exc:
             ap.error(f"{profile['model']} connector registration: {exc}")
+    elif profile and profile["model"] == "moonshotai/Kimi-K3":
+        from k31_layout import k3_connector_profile
+
+        profile, native_config = k3_connector_profile(
+            profile, Path(a.layout).resolve().parent, a.gpu
+        )
     if a.tp is None:
         a.tp = profile["tp"] if profile else 2
     if a.p == 8 and (
@@ -1452,7 +1458,7 @@ def run(resources):
                     if remaining == 0 or available < min(BT, remaining):
                         return available
                     end = min(before + available, req.num_tokens)
-                    if pro:
+                    if native_config is not None:
                         count = gpu.chunk_size(req, before, end - before)
                         if count <= 0:
                             return available
@@ -1460,7 +1466,7 @@ def run(resources):
                     elif end < req.num_tokens:
                         end = end // BT * BT
                     stops = (ent["junction"], (req.num_tokens - 1) // BT * BT)
-                    if not pro:
+                    if native_config is None:
                         end = min(
                             (pos for pos in stops if before < pos < end), default=end
                         )
@@ -1868,6 +1874,7 @@ def run(resources):
                     ),
                     p=a.p,
                     chunk=a.chunk,
+                    max_num_seqs=a.max_num_seqs,
                     requests=len(reqs),
                     prompt_tok=tot,
                     local_pct=round(100 * loc / tot, 2),

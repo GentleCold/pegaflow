@@ -92,13 +92,10 @@ def hits(index, model, dest):
     fig.subplots_adjust(
         left=0.064, right=0.989, top=0.755, bottom=0.199, hspace=0.99, wspace=0.18
     )
-    blocks = 1231 if model == "pro" else 1925
-    scope = (
-        "前 15 分钟"
-        if index[model, "kimi", "A", CAPS[0]]["window"] == "quick"
-        else "全量"
-    )
-    runtime = "0.35.0" if model == "pro" else "0.32.0"
+    sample = index[model, "kimi", "A", CAPS[0]]
+    blocks = sample["gpu_blocks"]
+    scope = "前 15 分钟" if sample["window"] == "quick" else "全量"
+    runtime = sample["replay_vllm"]
     heading(
         fig,
         f"{MNAME[model]}　{scope}请求的前缀命中分布",

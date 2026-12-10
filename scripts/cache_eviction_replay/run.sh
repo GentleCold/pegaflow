@@ -61,8 +61,7 @@ case $policy in
     *) exit 2 ;;
 esac
 if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
-    export REPLAY_GPU_BLOCKS=${REPLAY_GPU_BLOCKS:-1925}
-    runs="runs-deep-gpu-$REPLAY_GPU_BLOCKS"
+    runs="runs-k3-v0.35.0-pro-budget"
 else
     if [[ $policy == split ]]; then
         echo "Pro supports base and single policies." >&2

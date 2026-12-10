@@ -2,49 +2,53 @@
 # Run from the deployed replay directory. Each policy gets fresh servers and ports.
 set -eu
 driver_dir=$(cd "$(dirname "$0")" && pwd)
-export PYTHONPATH="$driver_dir/..${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$driver_dir:$driver_dir/..${PYTHONPATH:+:$PYTHONPATH}"
 root=${1:?output root}
 mkdir -p "$root"
 root=$(realpath "$root")
+pro_layout=${K31_PROFILE_DIR:-/root/kexi/evict-sim/align-2026-12-07/research/k31-profile}/k31-prefill.json
 if [[ ${REPLAY_HISTORICAL_K3:-0} == 1 ]]; then
     layout=/root/kexi/evict-sim/align-2026-12-07/research/kimi-layout.json
     inputs=${K3_INPUT_DIR:?missing K3 page-key directory}
     drive=${K3_DRIVE_DIR:?missing workload clock directory}
 else
-    layout=${K31_PROFILE_DIR:-../research/k31-profile}/k31-prefill.json
+    layout=$pro_layout
     inputs=${K31_INPUT_DIR:?missing Pro workload directory}
     drive=$inputs
 fi
-python=/root/kexi/pegaflow/python/.venv/bin/python
+python=${K31_PYTHON:-/root/kexi/evict-sim/align-2026-12-07/policy-study/k31-pro/runtime/vllm-0.35.0/bin/python}
+[[ -x $python ]] || { echo "Missing vLLM 0.35.0 interpreter: $python" >&2; exit 2; }
+python=$(realpath -s "$python")
 hybrid=/root/kexi/pegaflow-hybrid-prefix-eviction
 adaptive=/root/kexi/pegaflow-adaptive
 export PYTHONHOME=/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu
 export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
-export PATH=/root/kexi/pegaflow/python/.venv/bin:$PATH
+export PATH="$(dirname "$python"):$PATH"
 export TOKIO_WORKER_THREADS=4
 export PEGAFLOW_REPLAY_BYTE_DIVISOR=1728
 scale=0.0005787037037037037
-# Single B300 TP8 replica: 96% of 275040 MiB/card minus its share of
-# 1560860324864 packed weight bytes. Other runtime allocations reduce actual KV.
-rank_bytes=$((275040 * 1024 * 1024 * 96 / 100 - 1560860324864 / 8))
-b300_max_blocks=$((rank_bytes / (24 * 884736)))
-# Use half the ceiling in policy studies to expose host and peer hits.
-gpu_blocks=${REPLAY_GPU_BLOCKS:-$((b300_max_blocks / 2))}
-chunk=8192
-max_seqs=8
+# Both layouts use the Pro prefill limits and the same per-rank byte ceiling.
+settings=$(python3 - "$pro_layout" "$layout" <<'PYCFG'
+import json
+import sys
+from pathlib import Path
+from matrix import GPU_KV_BYTES_PER_RANK
+
+pro, layout = (json.loads(Path(path).read_text()) for path in sys.argv[1:])
+blocks = pro["gpu_blocks"]
+if "kda_state_bytes" in layout:
+    block_bytes = max(len(g["layers"]) * g["page_bytes"] for g in layout["groups"])
+    blocks = GPU_KV_BYTES_PER_RANK // block_bytes
+print(blocks, pro["max_num_batched_tokens"], pro["max_num_seqs"])
+PYCFG
+)
+read -r gpu_blocks chunk max_seqs <<< "$settings"
 if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
-    python=${K31_PYTHON:-../policy-study/k31-pro/runtime/vllm-0.35.0/bin/python}
-    [[ -x $python ]] || { echo "Set K31_PYTHON to the vLLM 0.35.0 interpreter" >&2; exit 2; }
-    python=$(realpath -s "$python")
-    export PATH="$(dirname "$python"):$PATH"
-    profile_settings=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["gpu_blocks"], p["max_num_batched_tokens"], p["max_num_seqs"])' "$layout")
-    read -r gpu_blocks chunk max_seqs <<< "$profile_settings"
     # The replay-only server uses one physical allocator byte per 512 logical bytes.
     export PEGAFLOW_REPLAY_BYTE_DIVISOR=512
     scale=0.001953125
     export REPLAY_BIN_DIR=${REPLAY_BIN_DIR:-../policy-study/k31-pro/bin}
     export REPLAY_CONNECTOR_DIR=${REPLAY_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
-    export PYTHONPATH="$(dirname "$layout")${PYTHONPATH:+:$PYTHONPATH}"
 fi
 [[ $gpu_blocks =~ ^[1-9][0-9]*$ ]] && (( gpu_blocks >= 2 )) || { echo "invalid GPU block budget: $gpu_blocks" >&2; exit 2; }
 binaries=$(realpath "${REPLAY_BIN_DIR:-../descriptor-build}")

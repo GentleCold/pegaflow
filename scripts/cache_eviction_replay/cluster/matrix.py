@@ -20,6 +20,7 @@ DATA = BASE / "k31-fixed-png-128"
 BUILDS = BASE / "pr480-e7d9c4d0-full"
 SPLIT = BASE / "pr480-tp8-numa-recheck"
 STUDY = BASE / "align-2026-12-07"
+GPU_KV_BYTES_PER_RANK = 26_789_081_088
 CAPS = (62.5, 125, 250, 500, 1000, 2000)
 
 
@@ -84,7 +85,6 @@ def launch(cell, out, window):
             REPLAY_NO_FORK_PROTECTION="1",
             REPLAY_DCP="1",
             REPLAY_PRO_DEMAND=str(int(arm != "A")),
-            REPLAY_GPU_BLOCKS="1925" if model == "k3" else "1231",
             REPLAY_GPU_PREFIX_READ=str(int(not fork)),
             REPLAY_HISTORICAL_K3=str(int(model == "k3")),
             REPLAY_SPLIT=str(int(fork)),
@@ -145,6 +145,8 @@ def main():
     ]
     plan = {
         "window": args.window,
+        "k3_vllm": "0.35.0",
+        "gpu_kv_budget_bytes_per_rank": GPU_KV_BYTES_PER_RANK,
         "cells": selected + split,
         "input_manifest": (DATA / "simulation.sha256").read_text(),
     }

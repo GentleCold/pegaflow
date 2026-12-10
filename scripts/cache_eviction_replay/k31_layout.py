@@ -8,7 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateDtypeCalculator,
+    MambaStateShapeCalculator,
+)
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     kda_prefill_checkpoint_alignment,
 )
@@ -26,7 +29,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    MLAAttentionSpec,
+    MambaSpec,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
@@ -139,6 +147,10 @@ def runtime_config(profile, directory):
         json.loads((directory / "config.json").read_text()),
         json.loads((directory / "dspark-config.json").read_text()),
     )
+    return materialize(groups, profile["gpu_blocks"], profile["prefix_match_unit"])
+
+
+def materialize(groups, blocks, page):
     cfg = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
@@ -146,10 +158,80 @@ def runtime_config(profile, directory):
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
-    config = get_kv_cache_config_from_groups(cfg, groups, profile["gpu_blocks"])
-    config.hash_block_size = profile["prefix_match_unit"]
-    config.kv_cache_layout = profile["kv_cache_layout"]
+    config = get_kv_cache_config_from_groups(cfg, groups, blocks)
+    config.hash_block_size = page
+    config.kv_cache_layout = "BLHNC"
     return config
+
+
+def k3_connector_profile(profile, directory, blocks):
+    """Use the K3 TP8 layer placement with the current vLLM cache managers."""
+    if version("vllm") != "0.35.0":
+        raise ValueError("K3 replay requires vLLM 0.35.0")
+    cfg = json.loads((directory / "kimi-k3-config.json").read_text())["text_config"]
+    linear = cfg["linear_attn_config"]
+    page = profile["block_tokens"]
+    shapes = MambaStateShapeCalculator.kda_state_shape(
+        profile["tp"],
+        linear["num_heads"],
+        linear["head_dim"],
+        conv_kernel_size=linear["short_conv_kernel_size"],
+    )
+    dtypes = MambaStateDtypeCalculator.kda_state_dtype(torch.bfloat16, "auto", "auto")
+    mla = MLAAttentionSpec(
+        block_size=page,
+        num_kv_heads=1,
+        head_size=cfg["kv_lora_rank"] + cfg["qk_rope_head_dim"],
+        dtype=torch.bfloat16,
+    )
+    kda = MambaSpec(
+        block_size=page,
+        shapes=shapes,
+        dtypes=dtypes,
+        page_size_padded=mla.page_size_bytes,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    if kda.state_content_size_bytes != profile["kda_state_bytes"]:
+        raise ValueError("K3 recurrent-state size disagrees with the model layout")
+    alignment = kda_prefill_checkpoint_alignment("flashkda")
+    policies = {
+        "full": FullAttentionManager.layer_config(mla),
+        "checkpoint": MambaManager.layer_config(
+            kda,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=int(alignment is not None),
+            prefill_checkpoint_alignment=alignment,
+        ),
+    }
+    groups = []
+    for row in sorted(profile["groups"], key=lambda g: g["gid"]):
+        policy = policies[row["kind"]]
+        if policy.spec.page_size_bytes != row["page_bytes"] or row["gid"] != len(
+            groups
+        ):
+            raise ValueError(
+                "K3 page size or group ordering disagrees with the model layout"
+            )
+        groups.append(
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(row["layers"], policy.spec),
+                manager_config=policy.manager_config,
+                block_size=page,
+            )
+        )
+    config = materialize(groups, blocks, page)
+    sizes = {tensor.size for tensor in config.kv_cache_tensors}
+    if len(sizes) != 1:
+        raise ValueError("Expected one shared K3 KV allocation per rank")
+    return {
+        **profile,
+        "dcp": 1,
+        "gpu_kv_bytes_per_rank": sizes.pop(),
+        "scheduler_block_tokens": page,
+        "num_hash_lookahead_tokens": 0,
+        "group_block_tokens": [page] * len(groups),
+        "replay_vllm": version("vllm"),
+    }, generate_scheduler_kv_cache_config([config])
 
 
 def replay_namespaces(config, profile):
