@@ -1,3 +1,43 @@
+--- a/pegaflow-core/src/block.rs
++++ b/pegaflow-core/src/block.rs
+@@ -7,3 +7,21 @@
+ use std::sync::Arc;
+-use std::time::Instant;
++use std::time::{Duration, Instant};
++
++fn inflight_clock() -> Duration {
++    use std::fs::File;
++    use std::os::unix::fs::FileExt;
++    use std::sync::OnceLock;
++
++    static CLOCK: OnceLock<Option<File>> = OnceLock::new();
++    static ORIGIN: OnceLock<Instant> = OnceLock::new();
++    let clock = CLOCK.get_or_init(|| std::env::var_os("PEGAFLOW_TRACE_CLOCK")
++        .map(|path| File::open(path).expect("open replay clock")));
++    if let Some(clock) = clock {
++        let mut bytes = [0u8; 8];
++        clock.read_exact_at(&mut bytes, 0).expect("read replay clock");
++        Duration::from_micros(u64::from_ne_bytes(bytes))
++    } else {
++        ORIGIN.get_or_init(Instant::now).elapsed()
++    }
++}
+ 
+@@ -368,3 +386,3 @@
+     footprint: u64,
+-    created_at: Instant,
++    created_at: Duration,
+     /// Per-slot NUMA node affinity, tracked during insertion for deterministic
+@@ -381,3 +399,3 @@
+             footprint: 0,
+-            created_at: Instant::now(),
++            created_at: inflight_clock(),
+             slot_numas: vec![NumaNode::UNKNOWN; total_slots],
+@@ -388,3 +406,3 @@
+     pub(crate) fn age(&self) -> std::time::Duration {
+-        self.created_at.elapsed()
++        inflight_clock().saturating_sub(self.created_at)
+     }
 --- a/pegaflow-core/src/lease.rs
 +++ b/pegaflow-core/src/lease.rs
 @@ -219,2 +219,6 @@
@@ -13,23 +53,43 @@
  impl PrefetchScheduler {
 +    pub(super) fn replay_has_queries(&self) -> bool {
 +        let pending = self.state.lock();
-+        !pending.active.is_empty() || !pending.members.is_empty() || !pending.failed_remote.is_empty()
++        !pending.active.is_empty() || !pending.members.is_empty()
 +    }
 +
      pub(super) async fn connect_peer(&self, peer: &str) -> Result<(), String> {
 --- a/pegaflow-core/src/storage/mod.rs
 +++ b/pegaflow-core/src/storage/mod.rs
-@@ -139,2 +139,6 @@
+@@ -139,2 +139,10 @@
++    pub(crate) async fn replay_gc_inflight(&self) -> usize {
++        self.write_pipeline.gc_stale_inflight(std::time::Duration::from_secs(300)).await
++    }
++
 +    pub(crate) fn replay_has_queries(&self) -> bool {
 +        self.prefetch.replay_has_queries()
 +    }
 +
      pub(crate) fn replay_snapshot(&self) -> Vec<u8> {
          self.read_cache.replay_snapshot()
+@@ -685,6 +693,7 @@
+     ) -> (usize, usize) {
+-        let cleaned = self
+-            .write_pipeline
+-            .gc_stale_inflight(inflight_max_age)
+-            .await;
++        let cleaned = if std::env::var_os("PEGAFLOW_TRACE_CLOCK").is_some() {
++            0 // The replay driver delivers the production minute tick before the next event.
++        } else {
++            self.write_pipeline.gc_stale_inflight(inflight_max_age).await
++        };
+         let (stale_prefetch, failed) = self
 --- a/pegaflow-core/src/lib.rs
 +++ b/pegaflow-core/src/lib.rs
-@@ -717,2 +717,7 @@
+@@ -717,2 +717,11 @@
          self.query_leases.release(lease)
++    }
++
++    pub async fn replay_gc_inflight(&self) -> usize {
++        self.storage.replay_gc_inflight().await
 +    }
 +
 +    pub async fn replay_drained(&self) -> bool {
@@ -38,14 +98,19 @@
      }
 --- a/pegaflow-server/src/http_server.rs
 +++ b/pegaflow-server/src/http_server.rs
-@@ -19,2 +19,6 @@
+@@ -19,2 +19,10 @@
      prometheus_registry: Option<Registry>,
++}
++
++async fn replay_gc(State(state): State<AppState>) -> Json<usize> {
++    Json(state.engine.replay_gc_inflight().await)
 +}
 +
 +async fn replay_drained(State(state): State<AppState>) -> Json<bool> {
 +    Json(state.engine.replay_drained().await)
  }
-@@ -184,2 +188,3 @@
+@@ -184,2 +192,4 @@
          .route("/replay/resident", get(replay_snapshot))
 +        .route("/replay/drained", get(replay_drained))
++        .route("/replay/gc", post(replay_gc))
          .route("/health", get(health_handler))

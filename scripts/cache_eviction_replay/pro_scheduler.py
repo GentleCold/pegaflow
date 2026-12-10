@@ -51,6 +51,7 @@ class ProScheduler(scheduler.Scheduler):
         super().__init__(*servers[0], instance, servers[1:])
         self.nodes, self.rpcs = nodes, rpcs
         self.share_cache = share_cache
+        self.match_step = semantics.step_of(self._layout.groups)
         self.instance = instance
         self.keep_step = compute_keep_step_tokens(nodes[0].layout, alpha)
         self.comparisons = self.mismatches = 0
@@ -103,13 +104,17 @@ class ProScheduler(scheduler.Scheduler):
             signature = (local, points[0])
             previous = self.candidates.get(rid)
             if previous is None or previous[0] != signature:
-                choices = [self._available_points(n, rec, local, points) for n in self.nodes]
+                choices = [
+                    self._available_points(n, rec, local, points) for n in self.nodes
+                ]
                 if len(choices) > 1:
                     self.comparisons += 1
                     best = [next(iter(c), 0) for c in choices]
                     if len(set(best)) > 1:
                         self.mismatches += 1
-                    choices[0] = deque([best[0]] if best[0] and len(set(best)) == 1 else [])
+                    choices[0] = deque(
+                        [best[0]] if best[0] and len(set(best)) == 1 else []
+                    )
                 self.candidates[rid] = signature, choices[0]
             remaining = self.candidates[rid][1]
             points = [remaining[0]] if remaining else []
@@ -121,15 +126,51 @@ class ProScheduler(scheduler.Scheduler):
         for node, rpc in zip(self.nodes, self.rpcs):
             if not rpc.refresh:
                 continue
-            groups = {kind: [] for kind in (semantics.FULL, semantics.CHECKPOINT, semantics.WINDOW)}
+            groups = {
+                kind: []
+                for kind in (semantics.FULL, semantics.CHECKPOINT, semantics.WINDOW)
+            }
             for ns in node.layout.namespaces:
                 bt = ns.group.block_tokens
-                keys = ns.keys(request.block_hashes)[:request.num_tokens // bt]
+                keys = ns.keys(request.block_hashes)[: request.num_tokens // bt]
                 if keys:
-                    groups[ns.group.kind].append((ns.namespace, keys, bt, ns.group.window_tokens))
+                    groups[ns.group.kind].append(
+                        (ns.namespace, keys, bt, ns.group.window_tokens)
+                    )
             if any(groups.values()):
                 rpc.refresh_prefix(self.instance, *groups.values(), self.keep_step)
         super().request_finished(rid)
+
+    def _local_resume(self, request, local):
+        groups = self._layout.groups
+        cap = request.num_tokens - 1
+        top = cap // self.match_step * self.match_step
+        if top <= local:
+            return local
+        ranges = []
+        paths = []
+        for ns, group in zip(self._layout.namespaces, groups, strict=True):
+            keys = ns.keys(request.block_hashes)
+            start = local // group.block_tokens
+            if group.kind == semantics.WINDOW and getattr(
+                group, "window_at_request_end", False
+            ):
+                start = max(
+                    start,
+                    (request.num_tokens - group.window_tokens) // group.block_tokens,
+                )
+            stop = min(len(keys), top // group.block_tokens)
+            ranges.append(range(start, stop))
+            paths.append(keys[start:stop])
+        masks = [node.local_presence(paths) for node in self.nodes]
+        bits = iter(masks[0]) if len(masks) == 1 else map(all, zip(*masks, strict=True))
+        present = []
+        for indices, group in zip(ranges, groups, strict=True):
+            hits = set(range(local // group.block_tokens))
+            hits.update(index for index in indices if next(bits))
+            present.append(hits)
+        assert next(bits, None) is None
+        return semantics.resolve(groups, present, request.num_tokens)
 
     def _lookup(self, rec, local):
         rid = rec.request.request_id
@@ -139,23 +180,7 @@ class ProScheduler(scheduler.Scheduler):
                 # Without peers, even a save that finishes during lookup is a RAM hit.
                 ram = None
                 if self.share_cache:
-                    paths = [
-                        ns.keys(rec.request.block_hashes) for ns in self._layout.namespaces
-                    ]
-                    masks = []
-                    for node in self.nodes:
-                        request = node.batch_type(instance_id=self.instance)
-                        for ns, keys in zip(node.layout.namespaces, paths, strict=True):
-                            for key in keys:
-                                request.keys.add(namespace=ns.namespace, prefix=key)
-                        masks.append(node.local_members(request, timeout=30).present)
-                    bits = iter(map(all, zip(*masks, strict=True)))
-                    present = [{i for i in range(len(keys)) if next(bits)} for keys in paths]
-                    assert next(bits, None) is None
-                    groups = self._layout.groups
-                    for indices, group in zip(present, groups, strict=True):
-                        indices.update(range(local // group.block_tokens))
-                    ram = semantics.resolve(groups, present, rec.request.num_tokens)
+                    ram = self._local_resume(rec.request, local)
                 self.snapshots[rid] = (local, ram)
             while True:
                 hit = super()._lookup(rec, local)

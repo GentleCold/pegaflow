@@ -29,7 +29,7 @@ from pathlib import Path
 
 from pegaflow.connector_v2 import layout as layout_mod
 from pegaflow.connector_v2 import semantics as sem
-from replay_clock import CLOCK, ReplayClock
+from replay_clock import CLOCK, CLOCK_RATE, ReplayClock
 from transport_audit import check_transport
 from turns import Turns
 
@@ -126,9 +126,13 @@ class Node:
             request_serializer=self.batch_type.SerializeToString,
             response_deserializer=message_type("ReplayRankCounts").FromString,
         )
+        self.probe_headers = []
+        for ns in layout.namespaces:
+            field = self.batch_type()
+            field.keys.add(namespace=ns.namespace, prefix=bytes(32))
+            self.probe_headers.append(field.SerializeToString()[:-32])
         self.local_members = channel.unary_unary(
             "/pegaflow.ReplayRanks/LocalMembers",
-            request_serializer=self.batch_type.SerializeToString,
             response_deserializer=message_type("ReplayLocalMembers").FromString,
         )
         self.available_members = channel.unary_unary(
@@ -171,7 +175,20 @@ class Node:
         self.rejected = 0
         self.rank_saves = [[0] * len(self.slices) for _ in range(tp)]
 
+    def local_presence(self, paths):
+        # Each key ends in a 32-byte digest. Reuse the protobuf framing for its
+        # namespace while preserving byte-for-byte the ordinary repeated field.
+        groups = (
+            header + header.join(keys)
+            for header, keys in zip(self.probe_headers, paths, strict=True)
+            if keys
+        )
+        return self.local_members(
+            self.probe_instance + b"".join(groups), timeout=30
+        ).present
+
     def register(self, instance):
+        self.probe_instance = self.batch_type(instance_id=instance).SerializeToString()
         for rank, client in enumerate(self.rank_clients):
             roles = [
                 dict(ns.role(rank), slice_bytes=size)
@@ -307,6 +324,7 @@ class Fleet:
         self.host = host
         self.tp = tp
         self.logs = logs
+        self.control_pool = ThreadPoolExecutor(max_workers=8)
 
     def start(
         self,
@@ -397,10 +415,21 @@ class Fleet:
             )
             self.procs.append(proc)
 
+    def collect_inflight(self):
+        from urllib.request import Request, urlopen
+
+        def collect(node):
+            port = self.base_port + node + 1000
+            req = Request(f"http://127.0.0.1:{port}/replay/gc", method="POST")
+            with urlopen(req, timeout=30) as reply:
+                return int(json.load(reply))
+
+        return sum(self.control_pool.map(collect, range(len(self.procs))))
+
     def drained(self):
         from urllib.request import urlopen
 
-        for node in range(len(self.procs)):
+        def check(node):
             port = self.base_port + node + 1000
             with urlopen(
                 f"http://127.0.0.1:{port}/replay/drained", timeout=30
@@ -412,17 +441,13 @@ class Fleet:
                 raise RuntimeError(
                     f"Could not read replay drain gauges on port {port}: {gauges}"
                 )
-            # The exporter creates these series on first use.
-            if any(
+            # A partial object stays resident until a later save or a trace GC tick.
+            return not any(
                 gauges.get(key, 0)
-                for key in (
-                    "pegaflow_inflight_bytes",
-                    "pegaflow_transfer_lock_active",
-                    "pegaflow_backup_role",
-                )
-            ):
-                return False
-        return True
+                for key in ("pegaflow_transfer_lock_active", "pegaflow_backup_role")
+            )
+
+        return all(list(self.control_pool.map(check, range(len(self.procs)))))
 
     def wait_ready(self):
         # Initializing all ranks and pinning large pools takes place before
@@ -477,6 +502,7 @@ class Fleet:
         return node
 
     def close(self):
+        self.control_pool.shutdown()
         processes = self.procs + ([self.meta] if self.meta else [])
         for proc in processes:
             if proc.poll() is None:
@@ -841,7 +867,9 @@ def run(resources):
     ingress = json.loads(Path(__file__).with_name("ingress.json").read_text())
     copy_rate = ingress["calibration_page_bytes"] / ingress["seconds_per_external_page"]
     # The replay server accounts each physical byte as 512 bytes on its timed copy lane.
-    os.environ["REPLAY_D2H_BYTES_PER_SECOND"] = str(copy_rate * a.scale * 512)
+    os.environ["REPLAY_D2H_BYTES_PER_SECOND"] = str(
+        copy_rate * a.scale * 512 * CLOCK_RATE
+    )
 
     def start_servers():
         # Serialize mapped pool initialization, while every arm can parse
@@ -1049,6 +1077,10 @@ def run(resources):
         dispatch(at, n)
     ready = last_progress = time.monotonic()
     clock = ReplayClock(ready)
+
+    def set_time(value):
+        atomic_store(clock_address, round(value * 1e6), 3)
+
     cuts = deque((360, 600, 840) if a.p > 1 else ())
     now = 0.0
     while True:
@@ -1061,7 +1093,7 @@ def run(resources):
             break
         now = min(next_at, cuts[0]) if cuts else next_at
         clock.wait(now, replicas, fleet.drained)
-        atomic_store(clock_address, round(now * 1e6), 3)
+        clock.publish(now, set_time, fleet.collect_inflight)
         if cuts and now == cuts[0]:
             take_snapshot(str(cuts.popleft()), now)
         if time.monotonic() - last_progress >= 30:
