@@ -1,12 +1,15 @@
 """Exercise the released AsyncScheduler with a timing-only GPU executor."""
 
-import heapq
 import json
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
+from pegaflow.connector_v2.connector import PegaKVConnectorV2, PegaWorkerMetadata
+from rank_workers import Forward, RankWorkers
 from vllm.config import SchedulerConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -14,23 +17,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import KVConnectorFactory
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-from pegaflow.connector_v2.connector import PegaKVConnectorV2, PegaWorkerMetadata
 
 
 def build(a, profile, kv, conn, nodes):
-    draft = json.loads((Path(a.layout).parent / "dspark-config.json").read_text())
-    spec = NS(
-        num_speculative_tokens=4,
-        num_speculative_tokens_per_batch_size=None,
-        prefill_context_kv_only=False,
-        draft_model_config=NS(hf_config=NS(**draft)),
-    )
-    sc = DSparkSpeculatorConfig(spec)
-    spec.max_num_new_slots_for_drafting = sc.max_num_new_slots_for_drafting
+    spec = sc = None
+    if profile.get("num_speculative_tokens"):
+        draft = json.loads((Path(a.layout).parent / "dspark-config.json").read_text())
+        spec = NS(
+            num_speculative_tokens=profile["num_speculative_tokens"],
+            num_speculative_tokens_per_batch_size=None,
+            prefill_context_kv_only=False,
+            draft_model_config=NS(hf_config=NS(**draft)),
+        )
+        sc = DSparkSpeculatorConfig(spec)
+        spec.max_num_new_slots_for_drafting = sc.max_num_new_slots_for_drafting
     transfer = NS(
         is_kv_consumer=True,
         is_kv_producer=True,
@@ -39,7 +44,7 @@ def build(a, profile, kv, conn, nodes):
     )
     cfg = NS(
         scheduler_config=SchedulerConfig(
-            max_model_len=278528,
+            max_model_len=a.max_model_len,
             is_encoder_decoder=False,
             max_num_seqs=a.max_num_seqs,
             max_num_batched_tokens=a.chunk,
@@ -57,7 +62,7 @@ def build(a, profile, kv, conn, nodes):
             uses_mrope=False,
             is_encoder_decoder=False,
             is_diffusion=False,
-            max_model_len=278528,
+            max_model_len=a.max_model_len,
             runner_type="generate",
             supports_multimodal_inputs=False,
             return_sampling_mask=False,
@@ -68,7 +73,7 @@ def build(a, profile, kv, conn, nodes):
         ec_events_config=None,
         parallel_config=NS(
             data_parallel_index=0,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=profile["dcp"],
             data_parallel_size=1,
             pipeline_parallel_size=1,
         ),
@@ -83,10 +88,10 @@ def build(a, profile, kv, conn, nodes):
         max_concurrent_batches=2,
         ec_transfer_config=None,
         ec_manager_config=NS(get_encoder_cache_manager_obj=lambda: None),
-        num_scheduled_spec_tokens=sc.num_scheduled_spec_tokens,
-        num_lookahead_tokens=sc.num_lookahead_tokens,
-        num_prefill_lookahead_tokens=sc.num_prefill_lookahead_tokens,
-        num_hash_lookahead_tokens=sc.num_hash_lookahead_tokens,
+        num_scheduled_spec_tokens=sc.num_scheduled_spec_tokens if sc else 0,
+        num_lookahead_tokens=sc.num_lookahead_tokens if sc else 0,
+        num_prefill_lookahead_tokens=sc.num_prefill_lookahead_tokens if sc else 0,
+        num_hash_lookahead_tokens=sc.num_hash_lookahead_tokens if sc else 0,
         speculative_config=spec,
         max_in_flight_tokens=a.chunk * 2,
         aux_output_config=NS(enabled=False),
@@ -109,71 +114,115 @@ def build(a, profile, kv, conn, nodes):
             hash_block_size=profile["block_tokens"],
         )
     # Same per-request override as the historical HTTP serving harness.
-    sched.kv_cache_manager.prefix_cache_lookup_enabled = lambda request: False
+    if a.disable_gpu_prefix_read:
+        sched.kv_cache_manager.prefix_cache_lookup_enabled = lambda request: False
     return sched
 
 
-def replay(
-    a, profile, kv, conn, srv, nodes, rows, turns, keys_of, obj_of, ingress, update
-):
-    from wall_queue import RankQueues
+@dataclass
+class Batch:
+    end: float
+    result: SchedulerOutput
+    ids: list[str]
+    samples: list[list[int]]
+    ready: Forward
 
-    queues = RankQueues(nodes, a.instance, a.host, (a.base_port, a.base_port + 1))
-    sched = build(a, profile, kv, conn, nodes)
-    bt = profile["block_tokens"]
-    options = SamplingParams(temperature=0.0, max_tokens=1)
-    ingress_cost = ingress["seconds_per_input_token"]
-    incoming = [(at + rows[n]["prompt"] * ingress_cost, n) for at, n in turns.initial]
-    heapq.heapify(incoming)
-    requests = {}
-    dump = {}
-    finished = set()
-    jobs = []
-    waiting_io = []
-    gpu_end = 0.0
-    last_io = 0.0
-    now = 0.0
-    step_count = 0
-    st = dict(
-        saves=0,
-        saves0=0,
-        saves_ck=0,
-        loads=0,
-        max_inflight_batches=0,
-        max_batch_tokens=0,
-    )
-    page = nodes[0].layout.namespaces[0]
-    rate = page.page_bytes * len(page.layers) / ingress["seconds_per_external_page"]
 
-    def add_arrivals():
-        while incoming and incoming[0][0] <= now:
-            at, n = heapq.heappop(incoming)
-            row = rows[n]
-            req = Request(
-                str(n),
-                np.zeros(row["prompt"], dtype=np.int32),
-                options,
-                None,
-                arrival_time=at,
-                block_hashes=[k.to_bytes(8, "little") + bytes(24) for k in keys_of(n)],
+class Replica:
+    """One vLLM scheduler and timed executor, regardless of its cache endpoint count."""
+
+    def __init__(self, index, a, profile, kv, conn, server, nodes, copy_rate):
+        self.index = index
+        self.sched = build(a, profile, kv, conn, nodes)
+        self.queues = RankWorkers(nodes, a.instance)
+        self.conn = conn
+        self.server = server
+        self.nodes = nodes
+        self.instance = a.instance
+        self.bt = profile["block_tokens"]
+        self.options = SamplingParams(temperature=0.0, max_tokens=1)
+        self.jobs = deque()
+        self.io = deque()
+        self.gpu_end = self.io_end = 0.0
+        self.dump = {}
+        self.stats = dict(
+            saves=0,
+            saves0=0,
+            saves_ck=0,
+            loads=0,
+            native_steps=0,
+            max_batch_tokens=0,
+            max_inflight_batches=0,
+        )
+        self.rate = copy_rate
+
+    def admit(self, n, now, row, keys, status):
+        self.dump[n] = dict(
+            n=n,
+            node=self.index,
+            arrival=now,
+            **{k: row[k] for k in ("si", "sid", "j", "prompt")},
+        )
+        if status:
+            self.dump[n].update(t=now, lb=0, rb=0, ram_pages=0, status=status)
+            return
+        req = Request(
+            str(n),
+            np.zeros(row["prompt"], dtype=np.int32),
+            self.options,
+            None,
+            arrival_time=now,
+            block_hashes=[k.to_bytes(8, "little") + bytes(24) for k in keys],
+        )
+        self.sched.add_request(req)
+
+    def record_hit(self, rid, now, loads):
+        row = self.dump[int(rid)]
+        if "lb" in row:
+            return
+        req = self.sched.requests[rid]
+        data = req.prefill_stats
+        local, external = data.num_local_cached_tokens, data.num_external_cached_tokens
+        if local % self.bt or external % self.bt:
+            raise ValueError(
+                f"unaligned prefill counters for {rid}: {local}, {external}"
             )
-            requests[str(n)] = req
-            sched.add_request(req)
+        origin = self.conn.origins.pop(rid, None)
+        ram = 0
+        if external:
+            if not origin:
+                raise RuntimeError(f"missing tier attribution for {rid}")
+            lease, begin, end, ram = origin
+            if (begin, end) != (local, local + external) or not any(
+                lease in load.leases for load in loads if load.req_id == rid
+            ):
+                raise RuntimeError(
+                    f"cache tier attribution does not match consumed lease for {rid}"
+                )
+        rb = (local + external) // self.bt
+        record = self.conn._reqs.get(rid)
+        row.update(
+            t=now,
+            lb=local // self.bt,
+            rb=rb,
+            ram_pages=ram,
+            full=max(rb, record.junction // self.bt if record else 0),
+            top=req.shared_prefix_boundary,
+        )
 
-    while incoming or jobs or waiting_io or sched.has_requests():
-        queues.pace(now)
-        add_arrivals()
-        while len(jobs) < 2 and sched.should_schedule():
-            step_count += 1
-            update(step_count)
-            result = sched.schedule()
+    def schedule(self, now):
+        while len(self.jobs) < 2 and self.sched.should_schedule():
+            result = self.sched.schedule()
+            if self.conn.error:
+                raise self.conn.error
             plan = result.kv_connector_metadata.plan
             ids = list(result.num_scheduled_tokens)
+            for rid in set(ids) | {load.req_id for load in plan.loads}:
+                self.record_hit(rid, now, plan.loads)
             duration = 0.0
             samples = []
-            new_loads = plan.loads
             for rid, count in result.num_scheduled_tokens.items():
-                req = requests[rid]
+                req = self.sched.requests[rid]
                 start = req.num_computed_tokens - count
                 uncached = min(count, max(0, req.num_prompt_tokens - start))
                 duration += (
@@ -181,100 +230,65 @@ def replay(
                     + uncached * (2 * start + uncached) * 0.01727387 / 1e9
                 )
                 samples.append([1] if start + count >= req.num_prompt_tokens else [])
-            # Isolated HTTP fit includes the fixed request cost once per finishing forward.
             if any(samples):
                 duration += 0.072071626
-            start = max(now, gpu_end)
-            if new_loads:
+            start = max(now, self.gpu_end)
+            if plan.loads:
+                sizes = self.nodes[0].layout.namespaces
                 byte_count = sum(
-                    nodes[0].layout.namespaces[g].page_bytes
-                    * len(nodes[0].layout.namespaces[g].layers)
-                    for load in new_loads
+                    sizes[g].page_bytes * len(sizes[g].layers)
+                    for load in plan.loads
                     for g, _, _ in load.blocks
                 )
-                last_io = max(start, last_io) + byte_count / rate
-                waiting_io.append((last_io, new_loads))
-            # A polling-only execute need not spin through fictitious GPU forwards.
-            if not ids and not new_loads and waiting_io:
-                duration = max(duration, waiting_io[0][0] - start)
-            if not ids and not new_loads and not waiting_io and jobs:
-                # Keep the empty output in order behind its in-flight predecessor.
-                duration = 0.0
-            gpu_end = start + max(duration, 0.00001)
-            queues.submit(plan, gpu_end)
-            jobs.append((gpu_end, result, ids, samples, plan))
-            for rid in set(ids) | {load.req_id for load in new_loads}:
-                if rid in dump:
-                    continue
-                n = int(rid)
-                row = rows[n]
-                req = requests[rid]
-                data = req.prefill_stats
-                if data is None:
-                    raise RuntimeError(f"missing native prefill stats for {rid}")
-                hit = data.num_external_cached_tokens
-                assert data.num_local_cached_tokens == 0 and hit % bt == 0
-                rb = hit // bt
-                dump[rid] = dict(
-                    n=n,
-                    si=row["si"],
-                    sid=row["sid"],
-                    j=row["j"],
-                    node=0,
-                    prompt=row["prompt"],
-                    lb=0,
-                    rb=rb,
-                    ram_pages=rb,
-                    full=max(rb, conn._reqs[rid].junction // bt),
-                    top=req.shared_prefix_boundary,
-                    t=now,
-                )
+                self.io_end = max(start, self.io_end) + byte_count / self.rate
+                self.io.append((self.io_end, plan.loads))
+            elif not ids and self.io:
+                duration = max(duration, self.io[0][0] - start)
+            self.gpu_end = start + max(duration, 0.00001)
+            self.jobs.append(
+                Batch(self.gpu_end, result, ids, samples, self.queues.submit(plan))
+            )
+            st = self.stats
+            st["native_steps"] += 1
             st["max_batch_tokens"] = max(
                 st["max_batch_tokens"], sum(result.num_scheduled_tokens.values())
             )
-            st["max_inflight_batches"] = max(st["max_inflight_batches"], len(jobs))
+            st["max_inflight_batches"] = max(st["max_inflight_batches"], len(self.jobs))
+            st["saves"] += len(plan.saves)
+            st["saves0"] += sum(i == 0 for i, _, _ in plan.saves)
+            st["saves_ck"] += sum(i != 0 for i, _, _ in plan.saves)
             if not ids:
                 break
-        if jobs:
-            now, result, ids, samples, plan = jobs.pop(0)
-            queues.pace(now)
+
+    def complete(self, now):
+        completed = []
+        while self.jobs and self.jobs[0].end <= now:
+            batch = self.jobs.popleft()
+            batch.ready.set()
             recv = set()
-            while waiting_io and waiting_io[0][0] <= now:
-                _, loads = waiting_io.pop(0)
-                st["loads"] += srv.load(a.instance, loads)
+            while self.io and self.io[0][0] <= now:
+                _, loads = self.io.popleft()
+                self.stats["loads"] += self.server.load(self.instance, loads)
                 recv.update(load.req_id for load in loads)
-            if plan.saves:
-                st["saves"] += len(plan.saves)
-                st["saves0"] += sum(i == 0 for i, _, _ in plan.saves)
-                st["saves_ck"] += sum(i != 0 for i, _, _ in plan.saves)
             output = ModelRunnerOutput(
-                ids,
-                samples,
+                batch.ids,
+                batch.samples,
                 kv_connector_output=KVConnectorOutput(
                     finished_recving=recv,
-                    kv_connector_worker_meta=PegaWorkerMetadata(queues.through()),
+                    kv_connector_worker_meta=PegaWorkerMetadata(self.queues.through()),
                 ),
             )
-            sched.update_from_output(result, output)
-            for rid in ids:
-                n = int(rid)
-                if rid not in sched.requests and rid not in finished:
-                    finished.add(rid)
-                    for at, child in turns.complete(n, now):
-                        heapq.heappush(
-                            incoming, (at + rows[child]["prompt"] * ingress_cost, child)
-                        )
-        elif incoming:
-            now = max(now, incoming[0][0])
-        else:
-            raise RuntimeError("native scheduler stalled without an executor event")
-    turns.verify()
-    assert len(dump) == len(rows) == len(finished) and not conn.error
-    st["worker_rpcs"] = queues.finish()
-    conn.on_saved_through(queues.last_step)
-    st.update(
-        native_steps=step_count,
-        virtual_end=now,
-        clock_lag_p99_s=sorted(queues.lags)[int(0.99 * len(queues.lags))],
-    )
-    return list(dump.values()), st
+            # A later in-flight batch can also mention an already finished request.
+            live = [rid for rid in batch.ids if rid in self.sched.requests]
+            self.sched.update_from_output(batch.result, output)
+            for rid in live:
+                if rid not in self.sched.requests:
+                    self.dump[int(rid)]["prefill_end"] = now
+                    completed.append(int(rid))
+        return completed
+
+    def finish(self):
+        if self.io or self.jobs or self.sched.has_requests():
+            raise RuntimeError(f"replica {self.index} stopped with pending work")
+        self.stats["worker_rpcs"] = self.queues.finish()
+        self.conn.on_saved_through(self.queues.last_step)

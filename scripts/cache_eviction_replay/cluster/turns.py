@@ -1,4 +1,4 @@
-"""Response-completion barrier shared by both virtual GPU executors."""
+"""Release trace turns on completed responses across all serving replicas."""
 
 import hashlib
 import heapq

@@ -1,8 +1,8 @@
 """Instrument the standard V2 scheduler on multi-span layouts."""
 
+import math
 import os
 from collections import deque
-import math
 
 from pegaflow.connector_v2 import scheduler, semantics
 
@@ -46,10 +46,11 @@ def compute_keep_step_tokens(layout, alpha) -> int:
 
 
 class ProScheduler(scheduler.Scheduler):
-    def __init__(self, nodes, rpcs, instance, alpha):
+    def __init__(self, nodes, rpcs, instance, alpha, *, share_cache):
         servers = [(n.layout, rpc) for n, rpc in zip(nodes, rpcs, strict=True)]
         super().__init__(*servers[0], instance, servers[1:])
         self.nodes, self.rpcs = nodes, rpcs
+        self.share_cache = share_cache
         self.instance = instance
         self.keep_step = compute_keep_step_tokens(nodes[0].layout, alpha)
         self.comparisons = self.mismatches = 0
@@ -135,26 +136,27 @@ class ProScheduler(scheduler.Scheduler):
         try:
             if rid not in self.snapshots or self.snapshots[rid][0] != local:
                 self.executed += 1
-                paths = [
-                    ns.keys(rec.request.block_hashes) for ns in self._layout.namespaces
-                ]
-                masks = []
-                for node in self.nodes:
-                    request = node.batch_type(instance_id=self.instance)
-                    for ns, keys in zip(node.layout.namespaces, paths, strict=True):
-                        for key in keys:
-                            request.keys.add(namespace=ns.namespace, prefix=key)
-                    masks.append(node.local_members(request, timeout=30).present)
-                bits = iter(map(all, zip(*masks, strict=True)))
-                present = [{i for i in range(len(keys)) if next(bits)} for keys in paths]
-                assert next(bits, None) is None
-                groups = self._layout.groups
-                for indices, group in zip(present, groups, strict=True):
-                    indices.update(range(local // group.block_tokens))
-                self.snapshots[rid] = (
-                    local,
-                    semantics.resolve(groups, present, rec.request.num_tokens),
-                )
+                # Without peers, even a save that finishes during lookup is a RAM hit.
+                ram = None
+                if self.share_cache:
+                    paths = [
+                        ns.keys(rec.request.block_hashes) for ns in self._layout.namespaces
+                    ]
+                    masks = []
+                    for node in self.nodes:
+                        request = node.batch_type(instance_id=self.instance)
+                        for ns, keys in zip(node.layout.namespaces, paths, strict=True):
+                            for key in keys:
+                                request.keys.add(namespace=ns.namespace, prefix=key)
+                        masks.append(node.local_members(request, timeout=30).present)
+                    bits = iter(map(all, zip(*masks, strict=True)))
+                    present = [{i for i in range(len(keys)) if next(bits)} for keys in paths]
+                    assert next(bits, None) is None
+                    groups = self._layout.groups
+                    for indices, group in zip(present, groups, strict=True):
+                        indices.update(range(local // group.block_tokens))
+                    ram = semantics.resolve(groups, present, rec.request.num_tokens)
+                self.snapshots[rid] = (local, ram)
             while True:
                 hit = super()._lookup(rec, local)
                 plan = self.candidates.get(rid)
@@ -172,7 +174,7 @@ class ProScheduler(scheduler.Scheduler):
                     next(iter(hit.leases.values()))[0],
                     local,
                     hit.p,
-                    max(0, min(hit.p, ram) - local) // unit,
+                    max(0, (hit.p if ram is None else min(hit.p, ram)) - local) // unit,
                 )
             return hit
         except scheduler.QueryLoading:

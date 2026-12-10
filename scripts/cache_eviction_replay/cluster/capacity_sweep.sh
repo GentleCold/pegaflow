@@ -19,7 +19,7 @@ fi
 python=${K31_PYTHON:-/root/kexi/evict-sim/align-2026-12-07/policy-study/k31-pro/runtime/vllm-0.35.0/bin/python}
 [[ -x $python ]] || { echo "Missing vLLM 0.35.0 interpreter: $python" >&2; exit 2; }
 python=$(realpath -s "$python")
-hybrid=/root/kexi/pegaflow-hybrid-prefix-eviction
+runtime=/root/kexi/evict-sim/pr480-tp8-numa-recheck
 adaptive=/root/kexi/pegaflow-adaptive
 export PYTHONHOME=/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu
 export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
@@ -47,26 +47,24 @@ if [[ ${REPLAY_HISTORICAL_K3:-0} != 1 ]]; then
     # The replay-only server uses one physical allocator byte per 512 logical bytes.
     export PEGAFLOW_REPLAY_BYTE_DIVISOR=512
     scale=0.001953125
-    export REPLAY_BIN_DIR=${REPLAY_BIN_DIR:-../policy-study/k31-pro/bin}
-    export REPLAY_CONNECTOR_DIR=${REPLAY_CONNECTOR_DIR:-../policy-study/k31-pro/overlay}
 fi
 [[ $gpu_blocks =~ ^[1-9][0-9]*$ ]] && (( gpu_blocks >= 2 )) || { echo "invalid GPU block budget: $gpu_blocks" >&2; exit 2; }
-binaries=$(realpath "${REPLAY_BIN_DIR:-../descriptor-build}")
-replicas=8
-if [[ ${REPLAY_SPLIT:-0} == 1 ]]; then replicas=1; fi
-common=("$inputs/work.jsonl" "$drive/drive.jsonl" --fin "$drive/fin.json"
-        --layout "$layout" --p "${replicas}" --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs" --warm 0 --window 0.05
-        --timing-profile /root/kexi/evict-sim/align-2026-12-07/research/timing-profile.json)
+binaries=$(realpath "${REPLAY_BIN_DIR:-$runtime/copy-phase/bin}")
+common=("$inputs/work.jsonl" "$drive/drive.jsonl"
+        --layout "$layout" --p "${REPLAY_REPLICAS:-8}" --servers-per-replica "${REPLAY_SERVERS_PER_REPLICA:-1}"
+        --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs" --warm 0
+        --max-model-len "${REPLAY_MAX_MODEL_LEN:-1048576}")
+if [[ ${REPLAY_RECORDED_TAIL:-1} == 1 ]]; then common+=(--fin "$drive/fin.json"); fi
 case ${REPLAY_GPU_PREFIX_READ:-1} in
     0) common+=(--disable-gpu-prefix-read) ;;
     1) ;;
     *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
 esac
 run() {
-    local policy=$1 cap=$2 idx=$3 tree=$hybrid
+    local policy=$1 cap=$2 idx=$3 overlay=$runtime/overlay
     local d="$root/${policy}-$cap"
     local binary=$binaries/hybrid-prefix-eviction/pegaflow-server
-    if [[ $policy == adaptive ]]; then tree=$adaptive; binary=$binaries/adaptive/pegaflow-server; fi
+    if [[ $policy == adaptive ]]; then overlay=$adaptive/python; binary=$binaries/adaptive/pegaflow-server; fi
     local flags=()
     local logical_bytes pool_gib
     if [[ $cap == *GB ]]; then
@@ -94,7 +92,7 @@ run() {
     fi
     mkdir "$d" || return 1
     local rc=0
-    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$tree/python}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/time -f '%e' -o "$d/wall-seconds" \
+    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$overlay}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/time -f '%e' -o "$d/wall-seconds" \
         "$python" "$driver_dir/sim_conn.py" "${common[@]}" "${flags[@]}" \
         --exe "$binary" --server-logs "$d" \
         --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \

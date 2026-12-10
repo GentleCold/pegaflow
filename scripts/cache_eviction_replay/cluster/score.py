@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import mean
 
 from matrix import GPU_KV_BYTES_PER_RANK, digest, input_manifest, inputs
+from turns import Turns
 
 
 def rows(path):
@@ -36,6 +37,7 @@ class Trace:
         self.drive = sorted(
             (r for r in rows(drive) if "si" in r), key=lambda r: r["t0"]
         )
+        self.turns = Turns(self.drive, drive)
         self.paths = {}
         self.parents = {}
         self.page = 768 if model == "k3" else 1408
@@ -128,6 +130,13 @@ def score(out, model, trace, arm, cap, ref):
     split = model == "hour"
     replicas = 1 if split else 8
     bt = ref.page
+    assert d["scheduler"] == "vllm.AsyncScheduler"
+    assert d["servers_per_replica"] == (2 if split else 1)
+    for node in d["per_node"]:
+        assert len(node["worker_rpcs"]) == d["tp"]
+        assert sum(r["failures"] for r in node["worker_rpcs"]) == sum(
+            node["shard_rejected"]
+        )
     assert d["requests"] == len(ref.drive) and d["prompt_tok"] == ref.tokens
     assert (
         d["split"],
@@ -162,6 +171,7 @@ def score(out, model, trace, arm, cap, ref):
     route = [None] * len(ref.drive)
     gpu = ram = peer = 0
     admissions = {}
+    arrived, finished = {}, {}
     unserved = 0
     for i in range(replicas):
         for row in rows(out / f"requests.jsonl.{i}"):
@@ -175,6 +185,8 @@ def score(out, model, trace, arm, cap, ref):
                 and 0 <= row["lb"] <= row["rb"]
                 and row["rb"] * bt < row["prompt"]
             )
+            arrived[n], finished[n] = row["arrival"], row["response_end"]
+            assert ref.turns.ready_at[n] <= arrived[n] <= row["t"] <= finished[n]
             local = row["lb"]
             ext = row["rb"] - local
             local_ram = row["ram_pages"] if ext else 0
@@ -184,7 +196,7 @@ def score(out, model, trace, arm, cap, ref):
             gpu += local * bt
             ram += local_ram * bt
             peer += (ext - local_ram) * bt
-            if row.get("status") == "exceeds_gpu_capacity":
+            if row.get("status") in ("exceeds_gpu_capacity", "exceeds_model_length"):
                 assert not split and local == ext == 0
                 unserved += row["prompt"]
             else:
@@ -195,7 +207,13 @@ def score(out, model, trace, arm, cap, ref):
         d["local_tokens"],
         d["external_tokens"],
     )
-    assert len(seen) - len(admissions) == d["exceeds_gpu_capacity"]
+    for parent, children in ref.turns.children.items():
+        for child, delay in children:
+            assert arrived[child] >= finished[parent] + delay
+    assert (
+        len(seen) - len(admissions)
+        == d["exceeds_gpu_capacity"] + d["exceeds_model_length"]
+    )
     h = hashlib.sha256()
     for r, i in zip(ref.drive, route, strict=True):
         h.update(struct.pack("<5q", *ident(r), r["prompt"], i))
@@ -305,8 +323,6 @@ def main():
         if split:
             d = json.loads((leaf / "result.json").read_bytes())
             node = d["per_node"][0]
-            assert len(node["worker_rpcs"]) == 8
-            assert sum(w["failures"] for w in node["worker_rpcs"]) == sum(d["rejected"])
             row.update(rep=rep, virtual_end=node["virtual_end"])
             split_rows.setdefault(str(cap), {}).setdefault(arm, []).append(row)
         else:

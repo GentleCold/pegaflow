@@ -18,8 +18,7 @@ from threading import Lock
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
 DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1"))
-BUILDS = BASE / "pr480-e7d9c4d0-full"
-SPLIT = BASE / "pr480-tp8-numa-recheck"
+RUNTIME = BASE / "pr480-tp8-numa-recheck"
 STUDY = BASE / "align-2026-12-07"
 GPU_KV_BYTES_PER_RANK = 26_789_081_088
 CAPS = (62.5, 125, 250, 500, 1000, 2000)
@@ -115,9 +114,12 @@ def launch(cell, out, window):
             REPLAY_PRO_DEMAND=str(int(arm != "A")),
             REPLAY_GPU_PREFIX_READ=str(int(not split)),
             REPLAY_HISTORICAL_K3=str(int(model == "k3")),
-            REPLAY_SPLIT=str(int(split)),
-            REPLAY_BIN_DIR=str(SPLIT / "copy-phase/bin" if split else BUILDS / "bin"),
-            REPLAY_CONNECTOR_DIR=str((SPLIT if split else BUILDS) / "overlay"),
+            REPLAY_REPLICAS="1" if split else "8",
+            REPLAY_SERVERS_PER_REPLICA="2" if split else "1",
+            REPLAY_RECORDED_TAIL=str(int(model != "hour")),
+            REPLAY_MAX_MODEL_LEN="278528" if model == "hour" else "1048576",
+            REPLAY_BIN_DIR=str(RUNTIME / "copy-phase/bin"),
+            REPLAY_CONNECTOR_DIR=str(RUNTIME / "overlay"),
             PYTHONPATH=str(HERE.parent),
             K31_PYTHON=str(
                 STUDY / "policy-study/k31-pro/runtime/vllm-0.35.0/bin/python"
@@ -130,14 +132,7 @@ def launch(cell, out, window):
         if arm == "A":
             env["REPLAY_512_CONTROL"] = "1"
         if split:
-            for name in (
-                "PP1_CLOCK",
-                "GB300_SLOTS",
-                "DSPARK_WINDOW",
-                "GB300_PAIR_NUMA",
-                "LOCAL_SERVERS",
-            ):
-                env["REPLAY_" + name] = "1"
+            env["REPLAY_GB300_PAIR_NUMA"] = "1"
         with (
             free_ports(2 if split else 8) as slot,
             (folder / f"{cap}.log").open("w") as log,
@@ -171,6 +166,7 @@ def main():
     ]
     plan = {
         "window": args.window,
+        "scheduler": "vllm.AsyncScheduler",
         "k3_vllm": "0.35.0",
         "gpu_kv_budget_bytes_per_rank": GPU_KV_BYTES_PER_RANK,
         "cells": selected + split,
