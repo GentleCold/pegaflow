@@ -13,7 +13,7 @@ import tempfile
 from array import array
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -224,11 +224,20 @@ def page_hashes(ids, spans, page_tokens, salt=None):
     return keys
 
 
-def read_chunk(job, tokenizer, vision, manifest, simulated_size, text_only):
+def read_chunk(
+    job, tokenizer, vision, manifest, simulated_size, text_only, fixed_image=None
+):
     shard, start, end = job
     rows = []
     stats = Counter()
-    with shard.open("rb") as source:
+    with ExitStack() as stack:
+        source = stack.enter_context(shard.open("rb"))
+        if fixed_image:
+            from mixed_payload import normalize, pack_body
+
+            data_uri, packs = fixed_image
+            pack_name = f"{shard.stem}-{start}.gz"
+            sink = stack.enter_context((packs / pack_name).open("xb"))
         if start:
             source.seek(start - 1)
             if source.read(1) != b"\n":
@@ -248,6 +257,10 @@ def read_chunk(job, tokenizer, vision, manifest, simulated_size, text_only):
                 rows.append((rec["request_id"], None))
                 stats["excluded_media_requests"] += 1
                 continue
+            location = None
+            if fixed_image:
+                images = normalize(body, data_uri)
+                location = pack_body(body, sink, pack_name, images)
             ids, spans = tokenize(
                 body,
                 tokenizer,
@@ -260,7 +273,7 @@ def read_chunk(job, tokenizer, vision, manifest, simulated_size, text_only):
             keys = page_hashes(
                 ids, spans, PROFILE["prefix_match_unit"], body.get("cache_salt")
             )
-            rows.append((rec["request_id"], (len(ids), keys)))
+            rows.append((rec["request_id"], (len(ids), keys, location)))
     return rows, stats
 
 
@@ -285,6 +298,7 @@ def prepare(
     simulated_size=None,
     workers=1,
     text_only=False,
+    fixed_image=None,
 ):
     page = PROFILE["prefix_match_unit"]
     if output.exists():
@@ -302,7 +316,7 @@ def prepare(
             (path, pos, min(pos + chunk_size, size))
             for pos in range(0, size, chunk_size)
         )
-    context = (tokenizer, vision, manifest, simulated_size, text_only)
+    context = (tokenizer, vision, manifest, simulated_size, text_only, fixed_image)
     if workers < 1:
         raise ValueError("workers must be positive")
 
@@ -345,6 +359,9 @@ def prepare(
         with (
             (drive_dir / "drive.jsonl").open() as src,
             (stage / "drive.jsonl").open("w") as out,
+            (stage / "payload-index.jsonl").open("w")
+            if fixed_image
+            else nullcontext() as index,
         ):
             for (_, rid, trace, old_length), line in zip(ordered, src, strict=True):
                 drive = json.loads(line)
@@ -361,7 +378,9 @@ def prepare(
                 record = result.pop(rid)
                 if record is None:
                     continue
-                length, keys = record
+                length, keys, location = record
+                if index:
+                    index.write(json.dumps(location, separators=(",", ":")) + "\n")
                 if text_only:
                     key = f"{si}/0/{j}"
                     kept_finishes[key] = finishes[key]

@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # From the regular replay directory with the optional query-to-consumed-lease tracing enabled.
 set -euo pipefail
+code_dir=$(cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+    --full|--quick)
+        window=${1#--}
+        shift
+        output=${1:?specify a result directory}
+        shift
+        python3 "$code_dir/cluster/matrix.py" "$output" --window "$window" "$@"
+        exec python3 "$code_dir/cluster/score.py" "$output"
+        ;;
+esac
 if [[ ${1:-} == --historical-k3 ]]; then
     export REPLAY_HISTORICAL_K3=1
     shift
@@ -28,33 +39,21 @@ case $arm in
     both) ;;
     *) exit 2 ;;
 esac
-case $trace in
-    kimi)
-        if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
-            export REPLAY_LIMIT=10014
-        else
-            export K31_INPUT_DIR=${K31_INPUT_DIR:-../kimi-pro-text-inputs}
-            REPLAY_LIMIT=$(python3 - "$K31_INPUT_DIR/drive.jsonl" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1]) as stream:
-    print(sum(json.loads(line)["t0"] < 900 for line in stream))
-PY
-            )
-            export REPLAY_LIMIT
-        fi
-        ;;
-    agentx)
-        export REPLAY_LIMIT=3956
-        if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then
-            export K3_INPUT_DIR=../../agentx-k3/inputs K3_DRIVE_DIR=../../agentx-k3/inputs
-        else
-            export K31_INPUT_DIR=${K31_INPUT_DIR:-../../agentx-k31/inputs}
-        fi
-        ;;
-    *) exit 2 ;;
-esac
+case $trace in kimi|agentx) ;; *) exit 2 ;; esac
+model=pro
+if [[ $REPLAY_HISTORICAL_K3 == 1 ]]; then model=k3; fi
+read -r default_work default_drive < <(
+    PYTHONPATH="$code_dir/cluster" python3 -c 'from matrix import inputs; import sys; print(*inputs(*sys.argv[1:]))' "$model" "$trace"
+)
+if [[ $model == k3 ]]; then
+    export K3_INPUT_DIR=${K3_INPUT_DIR:-$default_work} K3_DRIVE_DIR=${K3_DRIVE_DIR:-$default_drive}
+    drive=$K3_DRIVE_DIR
+else
+    export K31_INPUT_DIR=${K31_INPUT_DIR:-$default_drive}
+    drive=$K31_INPUT_DIR
+fi
+REPLAY_LIMIT=$(python3 -c 'import sys,json; print(sum(json.loads(row)["t0"] < 900 for row in open(sys.argv[1])))' "$drive/drive.jsonl")
+export REPLAY_LIMIT
 case $policy in
     base) variant=base; export REPLAY_BIN_DIR=$study/verified/single ;;
     single) variant=stride; export REPLAY_BIN_DIR=$study/verified/single ;;
@@ -82,5 +81,8 @@ case $REPLAY_GPU_PREFIX_READ in
     *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
 esac
 runs="$runs-read-$REPLAY_GPU_PREFIX_READ"
+if [[ $trace == kimi && $drive == "$default_drive" ]]; then
+    runs="$runs-mixed-png"
+fi
 out=$study/$runs/$trace-$policy-$arm-$rep
-bash capacity_sweep.sh "$out" "$variant" "${gb}GB"
+bash "$code_dir/cluster/capacity_sweep.sh" "$out" "$variant" "${gb}GB"

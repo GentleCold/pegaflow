@@ -1,28 +1,47 @@
 # Kimi hybrid-cache capacity replay
 
-New 8P runs target the measured Kimi-K3.1-Pro B300 prefill profile in `k31-prefill.json` (TP8, DCP8, GPU prefix reads, 1,231 shared blocks). The ordered group spans are 1,408 / 1,408 / 1,408 / 11,264 / 1,408 tokens. The native vLLM planner reproduces three groups of 23 KDA layers, one group of 24 MLA layers and 24 indexers, and a five-layer DSpark sliding-window group. The default Pro replay requires the vLLM 0.35.0 release. The B300 profile was recorded with serving build 0.34.0rc1.dev543+g6edadd88. Set `REPLAY_DCP=1` for TP8 without DCP. The native planner then reports five 1,408-token group spans and the V2 rank policy stores one copy of each replicated MLA/indexer page. In both arms the imported V2 scheduler filters external KDA saves at the joint boundary before pinning. Connector V2 gathers the 48 physical MLA/indexer spans into one registered slot per saving rank. The policy replay uses the standard five-group query planner, real peer fetches and a byte-exact 1/512 scale for host capacity and objects. GPU copy timing is modeled.
+The four-figure comparison uses a single driver in `cluster/`, the corrected Kimi image-inclusive inputs and the ordered AgentX hash trace. The two 8P layouts use TP8/DCP1. A reproduces PR #480, B adds the public reclamation and demand-loading changes, and C adds single-pool eviction. Each split-TP8 cell uses the released AsyncScheduler, two four-rank servers, per-rank writes and the source arrival clock. All capacities share one 300-request manifest. The output includes all five cold repetitions and the three 8P resident snapshots.
 
-Install `k31-driver.patch` with `patch -p1` in the existing replay directory. Copy `pro_scheduler.py` into the replay directory. Copy `k31_layout.py`, `k31-prefill.json`, the pinned target's official `config.json` and the draft's `dspark-config.json` into `../research/k31-profile`. The layout verifier runs on the replay vLLM installation. Source data preparation runs on the archive host, using the official target tokenizer and vision processor.
+On the prepared 4090 host, choose an output directory per window. Running the same command again skips verified completed processes and continues unfinished cells. The four-figure renderer runs on a machine with Matplotlib and a Chinese font.
 
 ```bash
-export K31_PYTHON=/absolute/path/to/vllm-0.35.0/bin/python
-"$K31_PYTHON" k31_layout.py ../research/k31-profile/k31-prefill.json
-python k31_inputs.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR ../kimi-pro-text-inputs --text-only --workers 32
-# From the replay root, build with the connector source from this checkout.
-bash "$code/build-pro.sh"
-cd replay
-bash "$code/run.sh" base kimi 125 old 130
-bash "$code/run.sh" base kimi 125 both 131
-bash "$code/run.sh" single kimi 125 both 132
+code=/root/kexi/evict-sim/k31-fixed-png-128/code
+bash "$code/run.sh" --full /root/kexi/evict-sim/k31-fixed-png-128/runs/full
+# Use --quick and another output directory for the source-clock 900-second view.
+python3 "$code/cluster/figures.py" /path/to/results/scored.json /path/to/figures
+```
+
+The archive host stores normalized chat bodies. The simulator stores page hashes and timing views. Each layout reads the same Kimi token sequences with its native page size. The transfer manifest is `simulation.sha256`. The deployed server builds, connector overlay, native vLLM interpreters and model profiles are resolved by `cluster/matrix.py`. For a fresh input export on the archive host use the following commands.
+
+```bash
+export PYTHONPATH="$OPS_CHECKOUT/scripts${PYTHONPATH:+:$PYTHONPATH}"
+python mixed_payload.py RAW_SHARD_DIR OLD_EXPORT_JSONL DRIVE_DIR full --checkpoint "$MODEL_DIR" --b64-image "$OPS_CHECKOUT/dataset/img-base64/fmt_png_128x128.b64.txt" --workers 40
+python mixed_views.py full views
+python mixed_layout.py full k3-layout --checkpoint "$MODEL_DIR" --workers 40
 ```
 
 All three Pro arms use the PR1 joint-boundary save fix, grouped allocations per namespace and layer, and the usual source demotion on RDMA reads. The baseline uses 512-object LRU and queries all candidate checkpoints. The common arm caps each reclaim pass at 4 GiB of logical resident bytes (up to 512 objects) and reads backing membership for the KDA and sliding-window keys before fetching the deepest supported endpoint. A disappeared member causes a retry at a lower endpoint. The single arm keeps the shallowest complete intermediate checkpoint in each non-empty interval plus the deepest resident checkpoint on the path. It refreshes the sliding-window pages at those anchors and preserves source demotion after RDMA. This matrix excludes per-object allocation and per-allocation deficit sizing. The optional grid experiment uses a separate build.
 
-Place `k31-prefill.json` beside both Python tools. The Kimi policy run defaults to the text-only input. A request is eligible when its entire supplied message history contains only text. The exporter preserves its original session and turn IDs, arrival time and completion time. The short run selects arrivals before second 900 of the original capture. Score arrivals from second 180. Both warm-up and scoring use only the selected requests.
+Place `k31-prefill.json` beside both Python tools. The earlier text-only run used `k31_inputs.py --text-only`. A request is eligible when its entire supplied message history contains only text. The exporter preserves its original session and turn IDs, arrival time and completion time. The short run selects arrivals before second 900 of the original capture. Score arrivals from second 180. Both warm-up and scoring use only the selected requests.
 
 For a mixed-input experiment, omit `--text-only`, export to a separate directory and set `K31_INPUT_DIR` to that directory in the replay. The optional image manifest maps the SHA-256 of each exact URL string to its original width, height and stable media_id. Supply the same ID for verified aliases. For inline images the default ID is the SHA-256 of the upload bytes. The exporter joins by original request ID, writes both prompt lengths and page keys from the same tokens, and preserves the completion schedule.
 
 For an archive with expired image URLs, add `--simulate-missing-images 840 588 --workers 32` to the export command. The Pro processor gives this assumed resolution 630 visual tokens per unresolved image. These deterministic tokens occupy the image's original place in the prompt. Tool images share an identity across turns when their session, tool call ID and image ordinal match. Other unresolved images use the exact reference. Verified image records take precedence. The output `input-profile.json` records the assumed dimensions, simulated reference count and token totals. Omitting the simulation flag requires all image references to resolve.
+
+## Frozen multimodal inputs
+
+The current capture lives under `/data/k3/k31-fixed-png-128` on the archive host. The 4090 simulator has the corresponding hashes and clocks under `/root/kexi/evict-sim/k31-fixed-png-128`. The full trace and the first 900 seconds use the original arrivals. The portable `views/fork300` directory contains chat bodies for 300 requests, their original relative arrivals and a manifest. Requests share a fixed 128×128 PNG at each recorded image position. K3.1 Pro consumes 25 visual tokens per occurrence. The tokenizer, tools, cache salt and multimodal spans determine the page keys. AgentX uses its existing ordered hash trace.
+
+For Pro layouts, set `K31_INPUT_DIR` to `full` or `views/quick900`. For historical K3 layouts set `K3_INPUT_DIR` to `k3-layout` or `k3-layout/quick900` and `K3_DRIVE_DIR` to the matching Pro clock. These layouts consume the same normalized Pro token sequences with 1,408- and 768-token pages respectively. The historical character-estimated figures have a different denominator.
+
+For a live TP8/DCP1 fork300 run, transfer the portable directory inside the test environment. Set `K31_MIXED_PROFILE` to its `input-profile.json` on both nodes of the existing PR1 serving launcher. That mode loads the vision encoder, permits 12 images per prompt and selects the replay connector with local prefix reads disabled. The archived PR1 hardware `serve.sh` and `score.py` are under `.trellis/tasks/archive/2026-12/12-09-kimi-k31-pro-cross-node-tp8-baseline/replay` in the main workspace. The capture host also has the multimodal runner and launcher under `src/` beside the inputs. Mount the prior PegaFlow connector and metrics middleware as for the TP8 baseline.
+
+```bash
+python mixed_chat.py views/fork300 requests.jsonl --base-url "$TEST_BASE_URL" --model kimi-k31-pro --tag "$RUN_TAG"
+python score.py "$RUN_TAG" requests.jsonl "$PREFILL_LOG" --mixed-inputs views/fork300
+```
+
+The runner waits for the preceding turn to finish within each session and cancels outstanding work at 900 seconds on the quick and fork300 views. Fork300 uses one generated token and checks the returned prompt length. The scorer joins the server prefill counters with the captured before/after Prometheus snapshots. For full replay, allow the largest captured context and image count. The full prompt maximum is 287,302 tokens before generation, with up to 169 images in a single request.
 
 ## Hit-rate figures
 

@@ -1,0 +1,46 @@
+{
+  "0": [
+    {
+      "gid": 3,
+      "digest": "f806edde29973370e991b604c87dd76831f127866ef096ea5eed16606cc5b9a7"
+    },
+    {
+      "gid": 0,
+      "digest": "f2d0e4cae7e1e5140787de21ceaec51c96d40a42e685eee464935e6a3f1cfb62"
+    },
+    {
+      "gid": 1,
+      "digest": "2e683260dd005ec38e627dd471bff8b51708c5088eb5ab7929815ffc832d912b"
+    },
+    {
+      "gid": 2,
+      "digest": "eda1ef8b09ab3f4eced4a8878a9a6a5416f3a3e153deccd72878fcbce1c37bbb"
+    },
+    {
+      "gid": 4,
+      "digest": "1d1116080be9126adfff7f738777b91e0c729c87668846b167451445504e6824"
+    }
+  ],
+  "1": [
+    {
+      "gid": 3,
+      "digest": "e58635890dddff3b53f164cc18f3a937fa53463ddb3aedb27cb5b3bee7679cfd"
+    },
+    {
+      "gid": 0,
+      "digest": "f93f06824ca9734f1af679ce178fb487c3eefb5c22d53f1be9727e34fe84c4ae"
+    },
+    {
+      "gid": 1,
+      "digest": "dde06e7f799825e34cc1da8d9e39095ddea35d2918149a2c9775fed0594fda8d"
+    },
+    {
+      "gid": 2,
+      "digest": "1978cfca965d9ddef74507a1bb2c8d66dcebbcf29a5139e369ed1e184d0fc796"
+    },
+    {
+      "gid": 4,
+      "digest": "d8c133b13ed6a55d7ea950849aa043b397fecfd7edcdb539e8d93f7dc7bcf5fc"
+    }
+  ]
+}

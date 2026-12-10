@@ -1,0 +1,331 @@
+"""Audit each full-run result and classify the actual resident keys at three barriers."""
+
+import argparse
+import csv
+import hashlib
+import json
+import struct
+from collections import Counter
+from statistics import mean
+from matrix import DATA, inputs
+from pathlib import Path
+
+
+def rows(path):
+    with path.open() as r:
+        yield from map(json.loads, r)
+
+
+def ident(r):
+    return r["si"], r["sid"], r["j"]
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Trace:
+    def __init__(self, model, trace, window):
+        work_dir, drive_dir = inputs(model, trace, window)
+        work, drive, fin = (
+            work_dir / "work.jsonl",
+            drive_dir / "drive.jsonl",
+            drive_dir / "fin.json",
+        )
+        self.hashes = {
+            name: digest(path)
+            for name, path in [("work", work), ("drive", drive), ("fin", fin)]
+        }
+        self.drive = sorted(
+            (r for r in rows(drive) if "si" in r), key=lambda r: r["t0"]
+        )
+        if window == "quick" and model != "fork":
+            self.drive = [r for r in self.drive if r["t0"] < 900]
+        self.paths = {}
+        self.parents = {}
+        self.page = 768 if model == "k3" else 1408
+        for w in rows(work):
+            assert (
+                w["compact"]
+                and w["global_page_hashes"]
+                and w["page_tokens"] == self.page
+            )
+            for _, sid, j, path in w["reqs"]:
+                self.paths[w["si"], sid, j] = path
+        seen = set()
+        self.bound = 0
+        for r in self.drive:
+            path = self.paths[ident(r)][: r["prompt"] // self.page]
+            cap_blocks = (r["prompt"] - 1) // self.page
+            first = next(
+                (i for i, page in enumerate(path) if page not in seen), len(path)
+            )
+            self.bound += min(first, cap_blocks) * self.page
+            prev = None
+            for page in path:
+                assert self.parents.setdefault(page, prev) == prev
+                prev = page
+            seen.update(path)
+
+        self.tokens = sum(r["prompt"] for r in self.drive)
+        if model == "fork":
+            manifest = json.loads((drive_dir / "selection.json").read_bytes())
+            assert [r["global_id"] for r in self.drive] == manifest["global_ids"]
+            assert (
+                self.tokens == manifest["prompt_tokens"]
+                and self.bound == manifest["reusable_tokens"]
+            )
+
+
+def read_snapshot(out, label, sizes, divisor):
+    groups = [set() for _ in sizes]
+    copies = [0] * len(sizes)
+    physical = []
+    for i in range(8):
+        blob = (out / f"resident-{label}-p{i}.bin").read_bytes()
+        total, count = struct.unpack_from("<QQ", blob)
+        keys = set(struct.iter_unpack("<BQ", memoryview(blob)[16:]))
+        assert len(keys) == count and len(blob) == 16 + 9 * count
+        assert sum(sizes[g] for g, k in keys) == total * divisor
+        for g, k in keys:
+            groups[g].add(k)
+            copies[g] += 1
+        physical.append((total, count))
+    return groups, copies, physical
+
+
+def classify(groups, copies, sizes, parents, future):
+    mla, *rest = groups
+    connected = {None: True}
+    for p in mla:
+        path = []
+        while p in mla and p not in connected:
+            path.append(p)
+            p = parents[p]
+        for q in path:
+            connected[q] = connected.get(p, False)
+    ends = set.intersection(*groups)
+    ends = {p for p in ends if connected[p]}
+    if len(groups) == 5:
+        win = groups[-1]
+        ends = {p for p in ends if parents[p] is None or parents[p] in win}
+    support = set()
+    for p in ends:
+        while p is not None and p not in support:
+            support.add(p)
+            p = parents[p]
+    valid = [support, ends, ends, ends]
+    if len(groups) == 5:
+        valid.append(ends | {parents[p] for p in ends if parents[p] is not None})
+    out = Counter()
+    for i, (g, good, size) in enumerate(zip(groups, valid, sizes, strict=True)):
+        assert good <= g
+        out["extra"] += (copies[i] - len(g)) * size
+        out["unused"] += len(g - future) * size
+        out["useful"] += len(good & future) * size
+        out[["mla", "kda", "kda", "kda", "swa"][i]] += len((g - good) & future) * size
+    assert sum(out.values()) == sum(n * s for n, s in zip(copies, sizes))
+    return dict(out)
+
+
+def score(out, model, trace, arm, cap, ref):
+    d = json.loads((out / "result.json").read_text())
+    split = model == "fork"
+    replicas = 1 if split else 8
+    bt = ref.page
+    assert d["requests"] == len(ref.drive) and d["prompt_tok"] == ref.tokens
+    assert (
+        d["split"],
+        d["gpu_prefix_read"],
+        d["p"],
+        d["tp"],
+        d["page_tokens"],
+        d["blockwise_alloc"],
+    ) == (split, not split, replicas, 8, bt, False)
+    assert d["gpu"] == (1925 if model == "k3" else 1231) and (d["dcp"] or 1) == 1
+    assert abs(d["pool_gib"] * 2**30 - float(cap) * 1e9) < 1
+    assert d["policy"] == ("stride" if arm == "C" else "base")
+    assert len(d["gauges"]) == (2 if split else 8)
+    assert bool(d["refreshes"]) == (arm == "C")
+    audit = all(
+        n["demand"] == (arm != "A") and (arm == "A" or n["max_checkpoint_query"] <= 1)
+        for n in d["per_node"]
+    )
+    assert audit
+    if not split:
+        assert sum(len(n["connected_peers"]) for n in d["per_node"]) == 28
+    else:
+        assert len(d["per_node"][0]["rank_saves"]) == 8 and d["local_tokens"] == 0
+    seen = set()
+    route = [None] * len(ref.drive)
+    gpu = ram = peer = 0
+    admissions = {}
+    for i in range(replicas):
+        for row in rows(out / f"requests.jsonl.{i}"):
+            n = row["n"]
+            assert n not in seen and (ident(row), row["prompt"]) == (
+                ident(ref.drive[n]),
+                ref.drive[n]["prompt"],
+            )
+            assert (
+                row["node"] == i
+                and 0 <= row["lb"] <= row["rb"]
+                and row["rb"] * bt < row["prompt"]
+            )
+            local = row["lb"]
+            ext = row["rb"] - local
+            local_ram = row["ram_pages"] if ext else 0
+            assert 0 <= local_ram <= ext
+            if split:
+                assert local_ram == ext and row["t"] < 900
+            gpu += local * bt
+            ram += local_ram * bt
+            peer += (ext - local_ram) * bt
+            admissions[n] = row["t"]
+            route[n] = i
+            seen.add(n)
+    assert len(seen) == len(ref.drive) and (gpu, ram + peer) == (
+        d["local_tokens"],
+        d["external_tokens"],
+    )
+    h = hashlib.sha256()
+    for r, i in zip(ref.drive, route, strict=True):
+        h.update(struct.pack("<5q", *ident(r), r["prompt"], i))
+    assert h.hexdigest() == d["route_sha256"]
+    byt = Counter()
+    snaps = {}
+    sizes = d["object_bytes"]
+    if not split:
+        for t in (360, 600, 840):
+            assert float((out / f"resident-{t}.clock").read_text()) == t
+            groups, copies, physical = read_snapshot(
+                out, t, sizes, d["rdma_byte_divisor"]
+            )
+            future = set()
+            for n, r in enumerate(ref.drive):
+                if admissions[n] >= t:
+                    future.update(ref.paths[ident(r)][: (r["prompt"] - 1) // bt])
+            snaps[t] = classify(groups, copies, sizes, ref.parents, future)
+            byt.update(snaps[t])
+        _, _, final = read_snapshot(out, "final", sizes, d["rdma_byte_divisor"])
+        for (b, c), g in zip(final, d["gauges"], strict=True):
+            assert b == g.get("pegaflow_cache_resident_bytes", 0)
+            assert c == sum(
+                g.get("pegaflow_cache_resident_blocks." + k, 0)
+                for k in ["retained", "reclaimable"]
+            )
+    return dict(
+        model=model,
+        trace=trace,
+        arm=arm,
+        capacity_gb=float(cap),
+        requests=len(seen),
+        input_tokens=ref.tokens,
+        gpu=gpu,
+        ram=ram,
+        rdma=peer,
+        miss=ref.tokens - gpu - ram - peer,
+        content_ceiling_tokens=ref.bound,
+        hit_pct=100 * (gpu + ram + peer) / ref.tokens,
+        external_pct=100 * (ram + peer) / ref.tokens,
+        object_bytes=sizes,
+        divisor=d["rdma_byte_divisor"],
+        route_sha256=h.hexdigest(),
+        input_sha256=ref.hashes,
+        snapshots=snaps,
+        resident=sum(byt.values()),
+        **{
+            f"bytes_{key}": byt[key]
+            for key in ("unused", "extra", "useful", "mla", "kda", "swa")
+        },
+        save_rejections=sum(d["rejected"]),
+        refreshes=d["refreshes"],
+        comparisons=sum(n["endpoint_comparisons"] for n in d["per_node"]),
+        mismatches=sum(n["endpoint_mismatches"] for n in d["per_node"]),
+        keep_step=d["per_node"][0]["keep_step"],
+        replay_seconds=d["replay_seconds"],
+        raw=str(out),
+    )
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("root", type=Path)
+    args = cli.parse_args()
+    plan = json.loads((args.root / "plan.json").read_text())
+    assert plan["input_manifest"] == (DATA / "simulation.sha256").read_text()
+    dest = args.root / "results"
+    dest.mkdir(exist_ok=True)
+    refs = {}
+    scored = []
+    split_rows = {}
+    routes = {}
+    for model, trace, arm, cap, rep in plan["cells"]:
+        key = model, trace
+        if key not in refs:
+            refs[key] = Trace(model, trace, plan["window"])
+        ref = refs[key]
+        split = model == "fork"
+        folder = (
+            args.root
+            / (f"fork-repeats/{rep}" if split else "cells")
+            / model
+            / trace
+            / arm
+        )
+        leaf = folder / f"{'stride' if arm == 'C' else 'base'}-{cap}GB"
+        if (leaf / "exit").read_text().strip() != "0":
+            raise ValueError(f"unsuccessful cell {leaf}")
+        row = score(leaf, model, trace, arm, cap, ref)
+        row["window"] = plan["window"]
+        assert routes.setdefault(key, row["route_sha256"]) == row["route_sha256"]
+        for k in ("gpu", "ram", "rdma", "miss"):
+            row[k + "_pct"] = 100 * row[k] / row["input_tokens"]
+        row["effective_resident_pct"] = (
+            100 * row["bytes_useful"] / row["resident"] if row["resident"] else None
+        )
+        row["resident_gb_per_replica"] = (
+            row["resident"] / 24e9 if row["resident"] else None
+        )
+        if split:
+            d = json.loads((leaf / "result.json").read_bytes())
+            node = d["per_node"][0]
+            assert node["virtual_end"] <= 900 and len(node["worker_rpcs"]) == 8
+            assert sum(w["failures"] for w in node["worker_rpcs"]) == sum(d["rejected"])
+            row.update(rep=rep, virtual_end=node["virtual_end"])
+            split_rows.setdefault(str(cap), {}).setdefault(arm, []).append(row)
+        else:
+            scored.append(row)
+    assert len(scored) == 72 and len(plan["cells"]) == 117
+    summary = {}
+    for cap, arms in split_rows.items():
+        summary[cap] = {}
+        for arm, runs in arms.items():
+            assert [r["rep"] for r in runs] == list(range(1, 6))
+            rates = [r["external_pct"] for r in runs]
+            summary[cap][arm] = dict(
+                mean_pct=mean(rates), range_pct=[min(rates), max(rates)], runs=runs
+            )
+    cohort = refs["fork", "kimi"]
+    (dest / "fork300.json").write_text(
+        json.dumps(
+            dict(
+                cells=summary,
+                input_tokens=cohort.tokens,
+                requests=len(cohort.drive),
+                ceiling=100 * cohort.bound / cohort.tokens,
+            ),
+            indent=2,
+        )
+    )
+    (dest / "scored.json").write_text(json.dumps(scored, indent=2))
+    cols = [k for k, v in scored[0].items() if not isinstance(v, (list, dict))]
+    with (dest / "scored.csv").open("w") as f:
+        w = csv.DictWriter(f, cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(scored)
+    print("Audited all 72 full-trace cells and 45 independent fork300 runs")
+
+
+if __name__ == "__main__":
+    main()
