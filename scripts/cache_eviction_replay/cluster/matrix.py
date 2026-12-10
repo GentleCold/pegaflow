@@ -15,6 +15,8 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock
 
+from replay_clock import CLOCK
+
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
 DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1"))
@@ -167,6 +169,7 @@ def main():
     plan = {
         "window": args.window,
         "scheduler": "vllm.AsyncScheduler",
+        "clock": CLOCK,
         "k3_vllm": "0.35.0",
         "gpu_kv_budget_bytes_per_rank": GPU_KV_BYTES_PER_RANK,
         "cells": selected + split,

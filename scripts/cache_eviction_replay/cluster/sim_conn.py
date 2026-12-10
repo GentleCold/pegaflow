@@ -29,6 +29,7 @@ from pathlib import Path
 
 from pegaflow.connector_v2 import layout as layout_mod
 from pegaflow.connector_v2 import semantics as sem
+from replay_clock import CLOCK, ReplayClock
 from transport_audit import check_transport
 from turns import Turns
 
@@ -395,6 +396,33 @@ class Fleet:
                 env=env,
             )
             self.procs.append(proc)
+
+    def drained(self):
+        from urllib.request import urlopen
+
+        for node in range(len(self.procs)):
+            port = self.base_port + node + 1000
+            with urlopen(
+                f"http://127.0.0.1:{port}/replay/drained", timeout=30
+            ) as reply:
+                if not json.load(reply):
+                    return False
+            gauges = metrics(port)
+            if "error" in gauges or not gauges:
+                raise RuntimeError(
+                    f"Could not read replay drain gauges on port {port}: {gauges}"
+                )
+            # The exporter creates these series on first use.
+            if any(
+                gauges.get(key, 0)
+                for key in (
+                    "pegaflow_inflight_bytes",
+                    "pegaflow_transfer_lock_active",
+                    "pegaflow_backup_role",
+                )
+            ):
+                return False
+        return True
 
     def wait_ready(self):
         # Initializing all ranks and pinning large pools takes place before
@@ -1020,6 +1048,7 @@ def run(resources):
     for at, n in turns.initial:
         dispatch(at, n)
     ready = last_progress = time.monotonic()
+    clock = ReplayClock(ready)
     cuts = deque((360, 600, 840) if a.p > 1 else ())
     now = 0.0
     while True:
@@ -1031,9 +1060,7 @@ def run(resources):
         if next_at == float("inf"):
             break
         now = min(next_at, cuts[0]) if cuts else next_at
-        wait = ready + now - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
+        clock.wait(now, replicas, fleet.drained)
         atomic_store(clock_address, round(now * 1e6), 3)
         if cuts and now == cuts[0]:
             take_snapshot(str(cuts.popleft()), now)
@@ -1211,6 +1238,8 @@ def run(resources):
                 owner_index=index_stats,
                 startup_seconds=ready - started,
                 replay_seconds=drained - ready,
+                clock=CLOCK,
+                skipped_idle_seconds=clock.skipped_seconds,
                 per_node=stats,
                 saved_total=saved_total,
                 rejected=rejected,

@@ -1,0 +1,51 @@
+--- a/pegaflow-core/src/lease.rs
++++ b/pegaflow-core/src/lease.rs
+@@ -219,2 +219,6 @@
+ 
++    pub(crate) fn replay_has_leases(&self) -> bool {
++        !self.inner.leases.lock().expect("query leases lock poisoned").is_empty()
++    }
++
+     pub(crate) fn sweep_expired(&self) {
+--- a/pegaflow-core/src/storage/prefetch.rs
++++ b/pegaflow-core/src/storage/prefetch.rs
+@@ -261,2 +261,7 @@
+ impl PrefetchScheduler {
++    pub(super) fn replay_has_queries(&self) -> bool {
++        let pending = self.state.lock();
++        !pending.active.is_empty() || !pending.members.is_empty() || !pending.failed_remote.is_empty()
++    }
++
+     pub(super) async fn connect_peer(&self, peer: &str) -> Result<(), String> {
+--- a/pegaflow-core/src/storage/mod.rs
++++ b/pegaflow-core/src/storage/mod.rs
+@@ -139,2 +139,6 @@
++    pub(crate) fn replay_has_queries(&self) -> bool {
++        self.prefetch.replay_has_queries()
++    }
++
+     pub(crate) fn replay_snapshot(&self) -> Vec<u8> {
+         self.read_cache.replay_snapshot()
+--- a/pegaflow-core/src/lib.rs
++++ b/pegaflow-core/src/lib.rs
+@@ -717,2 +717,7 @@
+         self.query_leases.release(lease)
++    }
++
++    pub async fn replay_drained(&self) -> bool {
++        self.flush_saves_and_registrations().await;
++        !self.query_leases.replay_has_leases() && !self.storage.replay_has_queries()
+     }
+--- a/pegaflow-server/src/http_server.rs
++++ b/pegaflow-server/src/http_server.rs
+@@ -19,2 +19,6 @@
+     prometheus_registry: Option<Registry>,
++}
++
++async fn replay_drained(State(state): State<AppState>) -> Json<bool> {
++    Json(state.engine.replay_drained().await)
+ }
+@@ -184,2 +188,3 @@
+         .route("/replay/resident", get(replay_snapshot))
++        .route("/replay/drained", get(replay_drained))
+         .route("/health", get(health_handler))

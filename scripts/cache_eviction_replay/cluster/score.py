@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import mean
 
 from matrix import GPU_KV_BYTES_PER_RANK, digest, input_manifest, inputs
+from replay_clock import CLOCK
 from turns import Turns
 
 
@@ -130,7 +131,8 @@ def score(out, model, trace, arm, cap, ref):
     split = model == "hour"
     replicas = 1 if split else 8
     bt = ref.page
-    assert d["scheduler"] == "vllm.AsyncScheduler"
+    assert d["scheduler"] == "vllm.AsyncScheduler" and d["clock"] == CLOCK
+    assert d["skipped_idle_seconds"] >= 0
     assert d["servers_per_replica"] == (2 if split else 1)
     for node in d["per_node"]:
         assert len(node["worker_rpcs"]) == d["tp"]
@@ -277,6 +279,7 @@ def score(out, model, trace, arm, cap, ref):
         mismatches=sum(n["endpoint_mismatches"] for n in d["per_node"]),
         keep_step=d["per_node"][0]["keep_step"],
         replay_seconds=d["replay_seconds"],
+        skipped_idle_seconds=d["skipped_idle_seconds"],
         raw=str(out),
     )
 
@@ -286,6 +289,7 @@ def main():
     cli.add_argument("root", type=Path)
     args = cli.parse_args()
     plan = json.loads((args.root / "plan.json").read_text())
+    assert plan["clock"] == CLOCK
     assert plan["input_manifest"] == input_manifest(plan["window"])
     dest = args.root / "results"
     dest.mkdir(exist_ok=True)
