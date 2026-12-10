@@ -5,12 +5,16 @@ import base64
 import gzip
 import hashlib
 import json
+import multiprocessing
 import os
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from k31_inputs import PROFILE, chat_options, prepare
+from k31_inputs import PROFILE, chat_options, page_hashes, tokenize
+from mixed_views import IMAGE_SHA, publish
 
 
 def normalize(body, data_uri):
@@ -30,13 +34,13 @@ def pack_body(body, sink, name, images):
     compressed = gzip.compress(data, compresslevel=1, mtime=0)
     offset = sink.tell()
     sink.write(compressed)
-    return dict(
-        pack=name,
-        offset=offset,
-        size=len(compressed),
-        images=images,
-        sha256=hashlib.sha256(data).hexdigest(),
-    )
+    return {
+        "pack": name,
+        "offset": offset,
+        "size": len(compressed),
+        "images": images,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
 
 
 def read_body(root, entry):
@@ -48,58 +52,76 @@ def read_body(root, entry):
     return json.loads(data)
 
 
+def encode_shard(source):
+    rows = []
+    pack_name = source.stem + ".gz"
+    with source.open("rb") as raw, (packs / pack_name).open("xb") as sink:
+        for line in raw:
+            rec = json.loads(line)
+            body = json.loads(json.loads('"' + rec["request_body"] + '"'))
+            images = normalize(body, data_uri)
+            ids, spans = tokenize(body, tokenizer, vision)
+            if len(spans) != images:
+                raise ValueError("Number of encoded images differs from the payload")
+            salt = body.get("cache_salt")
+            rows.append(
+                (
+                    hashlib.sha256(rec["request_id"].encode()).hexdigest(),
+                    hashlib.sha256(rec["session_gen_id"].encode()).hexdigest(),
+                    round(datetime.fromisoformat(rec["send_ts"]).timestamp() * 1000),
+                    int(rec["e2e_latency_ms"]),
+                    int(rec["ttft_ms"] or 0),
+                    len(ids),
+                    page_hashes(ids, spans, 1408, salt),
+                    page_hashes(ids, spans, 768, salt),
+                    pack_body(body, sink, pack_name, images),
+                )
+            )
+    return rows
+
+
 def main():
+    global data_uri, tokenizer, vision, packs
     from replay.payload import load_b64_image_data_uri
     from transformers import AutoImageProcessor, AutoTokenizer
 
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "old_export", "drive_dir", "output"):
-        p.add_argument(name, type=Path)
-    p.add_argument("--b64-image", required=True)
-    p.add_argument("--checkpoint", required=True)
-    p.add_argument("--workers", type=int, default=1)
-    args = p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "source", type=Path, help="Annotated archive session/ directory"
+    )
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--b64-image", required=True)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--workers", type=int, default=10)
+    args = parser.parse_args()
     os.umask(0o077)
-    uri = load_b64_image_data_uri(args.b64_image)
-    digest = hashlib.sha256(
-        base64.b64decode(uri.split(",", 1)[1], validate=True)
-    ).hexdigest()
     if args.output.exists():
         raise FileExistsError(args.output)
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.checkpoint, trust_remote_code=True, revision=PROFILE["revision"]
-    )
+    data_uri = load_b64_image_data_uri(args.b64_image)
+    if (
+        hashlib.sha256(
+            base64.b64decode(data_uri.split(",", 1)[1], validate=True)
+        ).hexdigest()
+        != IMAGE_SHA
+    ):
+        raise ValueError("Expected the frozen llm-deploy-ops 128x128 PNG")
+    kwargs = {"trust_remote_code": True, "revision": PROFILE["revision"]}
+    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, **kwargs)
     tokenizer._encode_text_piece = lru_cache(4096)(tokenizer._encode_text_piece)
-    vision = AutoImageProcessor.from_pretrained(
-        args.checkpoint, trust_remote_code=True, revision=PROFILE["revision"]
-    )
+    vision = AutoImageProcessor.from_pretrained(args.checkpoint, **kwargs)
+    files = sorted(args.source.glob("*.jsonl"))
+    if not files:
+        raise ValueError("Missing annotated capture shards")
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
-        stage = Path(tmp)
+        stage = Path(tmp) / "kimi"
         packs = stage / "packs"
-        packs.mkdir()
-        out = stage / "full"
-        prepare(
-            args.source,
-            args.old_export,
-            args.drive_dir,
-            out,
-            tokenizer,
-            vision,
-            {},
-            workers=args.workers,
-            fixed_image=(uri, packs),
-        )
-        packs.rename(out / "packs")
-        profile = out / "input-profile.json"
-        info = json.loads(profile.read_bytes())
-        info.update(
-            image_mode="llm-deploy-ops-fixed-image",
-            image_sha256=digest,
-            image_mime=uri.split(";", 1)[0][5:],
-        )
-        profile.write_text(json.dumps(info, indent=2) + "\n")
-        out.rename(args.output)
-    print(json.dumps(info))
+        packs.mkdir(parents=True)
+        with ProcessPoolExecutor(
+            args.workers, mp_context=multiprocessing.get_context("fork")
+        ) as pool:
+            rows = [r for batch in pool.map(encode_shard, files) for r in batch]
+        publish(stage, rows)
+        stage.rename(args.output)
 
 
 if __name__ == "__main__":

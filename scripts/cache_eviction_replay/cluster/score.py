@@ -6,9 +6,10 @@ import hashlib
 import json
 import struct
 from collections import Counter
-from statistics import mean
-from matrix import DATA, GPU_KV_BYTES_PER_RANK, inputs
 from pathlib import Path
+from statistics import mean
+
+from matrix import GPU_KV_BYTES_PER_RANK, digest, input_manifest, inputs
 
 
 def rows(path):
@@ -18,10 +19,6 @@ def rows(path):
 
 def ident(r):
     return r["si"], r["sid"], r["j"]
-
-
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class Trace:
@@ -39,8 +36,6 @@ class Trace:
         self.drive = sorted(
             (r for r in rows(drive) if "si" in r), key=lambda r: r["t0"]
         )
-        if window == "quick" and model != "fork":
-            self.drive = [r for r in self.drive if r["t0"] < 900]
         self.paths = {}
         self.parents = {}
         self.page = 768 if model == "k3" else 1408
@@ -68,9 +63,9 @@ class Trace:
             seen.update(path)
 
         self.tokens = sum(r["prompt"] for r in self.drive)
-        if model == "fork":
-            manifest = json.loads((drive_dir / "selection.json").read_bytes())
-            assert [r["global_id"] for r in self.drive] == manifest["global_ids"]
+        if model == "hour":
+            manifest = json.loads((drive_dir / "input-profile.json").read_bytes())
+            assert len(self.drive) == manifest["requests"]
             assert (
                 self.tokens == manifest["prompt_tokens"]
                 and self.bound == manifest["reusable_tokens"]
@@ -130,7 +125,7 @@ def classify(groups, copies, sizes, parents, future):
 
 def score(out, model, trace, arm, cap, ref):
     d = json.loads((out / "result.json").read_text())
-    split = model == "fork"
+    split = model == "hour"
     replicas = 1 if split else 8
     bt = ref.page
     assert d["requests"] == len(ref.drive) and d["prompt_tok"] == ref.tokens
@@ -167,6 +162,7 @@ def score(out, model, trace, arm, cap, ref):
     route = [None] * len(ref.drive)
     gpu = ram = peer = 0
     admissions = {}
+    unserved = 0
     for i in range(replicas):
         for row in rows(out / f"requests.jsonl.{i}"):
             n = row["n"]
@@ -184,17 +180,22 @@ def score(out, model, trace, arm, cap, ref):
             local_ram = row["ram_pages"] if ext else 0
             assert 0 <= local_ram <= ext
             if split:
-                assert local_ram == ext and row["t"] < 900
+                assert local_ram == ext
             gpu += local * bt
             ram += local_ram * bt
             peer += (ext - local_ram) * bt
-            admissions[n] = row["t"]
+            if row.get("status") == "exceeds_gpu_capacity":
+                assert not split and local == ext == 0
+                unserved += row["prompt"]
+            else:
+                admissions[n] = row["t"]
             route[n] = i
             seen.add(n)
     assert len(seen) == len(ref.drive) and (gpu, ram + peer) == (
         d["local_tokens"],
         d["external_tokens"],
     )
+    assert len(seen) - len(admissions) == d["exceeds_gpu_capacity"]
     h = hashlib.sha256()
     for r, i in zip(ref.drive, route, strict=True):
         h.update(struct.pack("<5q", *ident(r), r["prompt"], i))
@@ -210,7 +211,7 @@ def score(out, model, trace, arm, cap, ref):
             )
             future = set()
             for n, r in enumerate(ref.drive):
-                if admissions[n] >= t:
+                if n in admissions and admissions[n] >= t:
                     future.update(ref.paths[ident(r)][: (r["prompt"] - 1) // bt])
             snaps[t] = classify(groups, copies, sizes, ref.parents, future)
             byt.update(snaps[t])
@@ -236,7 +237,9 @@ def score(out, model, trace, arm, cap, ref):
         gpu=gpu,
         ram=ram,
         rdma=peer,
-        miss=ref.tokens - gpu - ram - peer,
+        miss=ref.tokens - gpu - ram - peer - unserved,
+        unserved=unserved,
+        unserved_requests=len(seen) - len(admissions),
         content_ceiling_tokens=ref.bound,
         hit_pct=100 * (gpu + ram + peer) / ref.tokens,
         external_pct=100 * (ram + peer) / ref.tokens,
@@ -265,7 +268,7 @@ def main():
     cli.add_argument("root", type=Path)
     args = cli.parse_args()
     plan = json.loads((args.root / "plan.json").read_text())
-    assert plan["input_manifest"] == (DATA / "simulation.sha256").read_text()
+    assert plan["input_manifest"] == input_manifest(plan["window"])
     dest = args.root / "results"
     dest.mkdir(exist_ok=True)
     refs = {}
@@ -277,10 +280,10 @@ def main():
         if key not in refs:
             refs[key] = Trace(model, trace, plan["window"])
         ref = refs[key]
-        split = model == "fork"
+        split = model == "hour"
         folder = (
             args.root
-            / (f"fork-repeats/{rep}" if split else "cells")
+            / (f"hour-repeats/{rep}" if split else "cells")
             / model
             / trace
             / arm
@@ -291,7 +294,7 @@ def main():
         row = score(leaf, model, trace, arm, cap, ref)
         row["window"] = plan["window"]
         assert routes.setdefault(key, row["route_sha256"]) == row["route_sha256"]
-        for k in ("gpu", "ram", "rdma", "miss"):
+        for k in ("gpu", "ram", "rdma", "miss", "unserved"):
             row[k + "_pct"] = 100 * row[k] / row["input_tokens"]
         row["effective_resident_pct"] = (
             100 * row["bytes_useful"] / row["resident"] if row["resident"] else None
@@ -302,7 +305,7 @@ def main():
         if split:
             d = json.loads((leaf / "result.json").read_bytes())
             node = d["per_node"][0]
-            assert node["virtual_end"] <= 900 and len(node["worker_rpcs"]) == 8
+            assert len(node["worker_rpcs"]) == 8
             assert sum(w["failures"] for w in node["worker_rpcs"]) == sum(d["rejected"])
             row.update(rep=rep, virtual_end=node["virtual_end"])
             split_rows.setdefault(str(cap), {}).setdefault(arm, []).append(row)
@@ -318,13 +321,14 @@ def main():
             summary[cap][arm] = dict(
                 mean_pct=mean(rates), range_pct=[min(rates), max(rates)], runs=runs
             )
-    cohort = refs["fork", "kimi"]
-    (dest / "fork300.json").write_text(
+    cohort = refs["hour", "kimi"]
+    (dest / "hour.json").write_text(
         json.dumps(
             dict(
                 cells=summary,
                 input_tokens=cohort.tokens,
                 requests=len(cohort.drive),
+                sessions=len({ident(r)[:2] for r in cohort.drive}),
                 ceiling=100 * cohort.bound / cohort.tokens,
             ),
             indent=2,
@@ -336,7 +340,7 @@ def main():
         w = csv.DictWriter(f, cols, extrasaction="ignore")
         w.writeheader()
         w.writerows(scored)
-    print("Audited all 72 full-trace cells and 45 independent fork300 runs")
+    print("Audited all 72 full-trace cells and 45 independent hour runs")
 
 
 if __name__ == "__main__":

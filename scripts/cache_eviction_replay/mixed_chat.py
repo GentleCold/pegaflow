@@ -1,199 +1,181 @@
-"""Replay a prepared full, quick or fork300 workload through OpenAI Chat Completions."""
+"""Run recorded Kimi chats with AgentX 1.0.14's fixed-schedule conversation strategy."""
 
 import argparse
-import asyncio
 import hashlib
 import json
 import os
-import time
+import subprocess
+import sys
+import tempfile
 import uuid
-from collections import defaultdict
+from importlib.metadata import version
 from pathlib import Path
 
-import aiohttp
-
 from mixed_payload import read_body
+from mixed_views import jsonl
 
 
-async def replay(root, base_url, model, output, *, seconds=None, tag=None):
+def export(root, dst, model, tag):
     profile = json.loads((root / "input-profile.json").read_bytes())
     index = (root / "payload-index.jsonl").read_bytes()
-    if "payload_index_sha256" in profile:
-        if hashlib.sha256(index).hexdigest() != profile["payload_index_sha256"]:
-            raise ValueError("Frozen payload index has changed")
-    cohort = (root / "selection.json").is_file()
-    if cohort or profile.get("window") == "quick900":
-        seconds = min(900, seconds) if seconds is not None else 900
-    schedule = defaultdict(list)
-    with (root / "drive.jsonl").open() as drive:
-        for i, (row, entry) in enumerate(
-            zip(map(json.loads, drive), index.splitlines(), strict=True)
+    if hashlib.sha256(index).hexdigest() != profile["payload_index_sha256"]:
+        raise ValueError("Changed payload index")
+    drive_file = root / "drive.jsonl"
+    if hashlib.sha256(drive_file.read_bytes()).hexdigest() != profile["drive_sha256"]:
+        raise ValueError("Changed request order or timing")
+    count = 0
+    with drive_file.open() as drive:
+        for row, entry in zip(
+            map(json.loads, drive), map(json.loads, index.splitlines()), strict=True
         ):
-            key = row["si"], row["sid"]
-            if schedule[key] and schedule[key][-1][1]["j"] >= row["j"]:
-                raise ValueError("Session turns are out of order")
-            schedule[key].append((row.get("global_id", i), row, json.loads(entry)))
-    url = base_url.rstrip("/") + "/v1/chat/completions"
-    tag = tag or uuid.uuid4().hex
-    headers = {}
-    if os.environ.get("REPLAY_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["REPLAY_API_KEY"]
-    start = time.monotonic()
-
-    def now():
-        return time.monotonic() - start
-
-    failed = False
-
-    def record(data):
-        output.write(json.dumps(data, separators=(",", ":")) + "\n")
-        output.flush()
-
-    async with aiohttp.ClientSession(
-        headers=headers,
-        connector=aiohttp.TCPConnector(limit=0),
-        timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
-    ) as client:
-
-        async def session(turns):
-            nonlocal failed
-            for pos, (n, row, entry) in enumerate(turns):
-                result = dict(
-                    n=n,
-                    session=row["si"],
-                    turn=row["j"],
-                    prompt=row["prompt"],
-                    images=entry["images"],
-                    t=row["t0"],
+            body = read_body(root, entry)
+            body.update(
+                model=model,
+                stream=True,
+                stream_options={"include_usage": True},
+                request_id=f"k31-run-{tag}-{row['global_id']}",
+            )
+            if profile["window"] == "hour":
+                body.pop("max_completion_tokens", None)
+                body.update(
+                    max_tokens=1,
+                    temperature=0,
+                    n=1,
+                    kv_transfer_params={"replay_local_read": False},
                 )
-                try:
-                    await asyncio.sleep(max(0, row["t0"] - now()))
-                    body = await asyncio.to_thread(read_body, root, entry)
-                    body.update(
-                        model=model, stream=True, stream_options={"include_usage": True}
-                    )
-                    req_id = f"k31-run-{tag}-{n}"
-                    body["request_id"] = req_id
-                    result["request_id"] = req_id
-                    if cohort:
-                        body.pop("max_completion_tokens", None)
-                        body.update(
-                            max_tokens=1,
-                            temperature=0,
-                            n=1,
-                            kv_transfer_params={"replay_local_read": False},
-                        )
-                    if seconds is not None and now() >= seconds:
-                        raise asyncio.CancelledError
-                    result["dispatch"] = now()
-                    async with client.post(
-                        url,
-                        json=body,
-                        headers={"X-Request-Id": req_id},
-                        allow_redirects=False,
-                    ) as response:
-                        result["http"] = response.status
-                        if response.status != 200:
-                            result["http_error"] = response.status
-                        else:
-                            async for line in response.content:
-                                if not line.startswith(b"data:"):
-                                    continue
-                                message = line[5:].strip()
-                                if message == b"[DONE]":
-                                    result["done"] = True
-                                    break
-                                if not message:
-                                    continue
-                                event = json.loads(message)
-                                if event.get("error"):
-                                    result["stream_error"] = True
-                                for choice in event.get("choices", []):
-                                    delta = choice.get("delta", {})
-                                    if any(
-                                        delta.get(k)
-                                        for k in (
-                                            "content",
-                                            "reasoning",
-                                            "reasoning_content",
-                                            "tool_calls",
-                                        )
-                                    ) or choice.get("finish_reason"):
-                                        result.setdefault("first", now())
-                                if usage := event.get("usage"):
-                                    result.update(
-                                        actual_prompt=usage["prompt_tokens"],
-                                        completion=usage["completion_tokens"],
-                                    )
-                    result["ok"] = (
-                        result.get("done", False)
-                        and not result.get("stream_error")
-                        and result.get("actual_prompt") == row["prompt"]
-                        and (not cohort or result.get("completion") == 1)
-                    )
-                except asyncio.CancelledError:
-                    result.update(ok=False, cutoff=True)
-                except Exception as exc:
-                    result.update(ok=False, client_error=type(exc).__name__)
-                result["end"] = now()
-                if seconds is not None and result["end"] >= seconds:
-                    result.update(ok=False, cutoff=True)
-                record(result)
-                if not result["ok"]:
-                    failed = True
-                    for remaining, r, e in turns[pos + 1 :]:
-                        record(
-                            dict(
-                                n=remaining,
-                                session=r["si"],
-                                turn=r["j"],
-                                t=r["t0"],
-                                prompt=r["prompt"],
-                                images=e["images"],
-                                ok=False,
-                                end=result["end"],
-                                **(
-                                    {"cutoff": True}
-                                    if result.get("cutoff")
-                                    else {"blocked_by_predecessor": True}
-                                ),
-                            )
-                        )
-                    return
+            jsonl(
+                dst,
+                {
+                    "session_id": str(row["si"]),
+                    "timestamp": round(row["t0"] * 1000),
+                    "payload": body,
+                },
+            )
+            count += 1
+    if count != profile["requests"]:
+        raise ValueError("Incomplete workload")
+    return count
 
-        jobs = [asyncio.create_task(session(turns)) for turns in schedule.values()]
-        if jobs:
-            _, pending = await asyncio.wait(jobs, timeout=seconds)
-            for job in pending:
-                job.cancel()
-            await asyncio.gather(*jobs)
-    return not failed
+
+def verify_responses(root, output, tag):
+    profile = json.loads((root / "input-profile.json").read_bytes())
+    report = json.loads((output / "profile_export_aiperf.json").read_bytes())
+    if (
+        report["was_cancelled"]
+        or report["error_summary"]
+        or report["request_count"]["avg"] != profile["requests"]
+    ):
+        raise ValueError("Incomplete harness run or failed requests")
+    with (root / "drive.jsonl").open() as src:
+        expected = {(str(r["si"]), r["j"]): r for r in map(json.loads, src)}
+    times = {}
+    records = []
+    with (output / "profile_export.jsonl").open() as src:
+        for result in map(json.loads, src):
+            meta, metrics = result["metadata"], result["metrics"]
+            key = meta["conversation_id"], meta["turn_index"]
+            req = expected[key]
+            start, end = meta["request_start_ns"], meta["request_end_ns"]
+            prompt = metrics["usage_prompt_tokens"]["value"]
+            completion = metrics["usage_completion_tokens"]["value"]
+            if (
+                key in times
+                or meta["was_cancelled"]
+                or meta["context_overflow_skip"]
+                or start > end
+                or prompt != req["prompt"]
+                or (profile["window"] == "hour" and completion != 1)
+            ):
+                raise ValueError(f"Invalid response for turn {key}")
+            times[key] = (start, end)
+            records.append(
+                {
+                    "request_id": f"k31-run-{tag}-{req['global_id']}",
+                    "x_request_id": meta["x_request_id"],
+                    "start_ns": start,
+                    "end_ns": end,
+                    "prompt": prompt,
+                    "completion": completion,
+                }
+            )
+    if times.keys() != expected.keys() or len(
+        {r["x_request_id"] for r in records}
+    ) != len(records):
+        raise ValueError("Missing responses from the frozen manifest")
+    for (session, j), (start, _) in times.items():
+        if j and start < times[session, j - 1][1]:
+            raise ValueError(f"Overlapping responses in session {session} at turn {j}")
+    with (output / "requests.jsonl").open("w") as dst:
+        for record in records:
+            jsonl(dst, record)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    p.add_argument("output", type=Path)
-    p.add_argument("--base-url", required=True, help="test service URL before /v1")
+    p.add_argument("output", type=Path, help="New harness artifact directory")
+    p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--seconds", type=float)
-    p.add_argument("--tag", help="unique run label for joining server prefill counters")
-    args = p.parse_args()
-    if args.seconds is not None and args.seconds <= 0:
-        p.error("--seconds must be positive")
+    p.add_argument(
+        "--tokenizer", required=True, help="Trusted local Kimi tokenizer directory"
+    )
+    p.add_argument("--tag", default=None)
+    a = p.parse_args()
+    if version("agentx-harness") != "1.0.14":
+        p.error("Install agentx-harness==1.0.14")
     os.umask(0o077)
-    with args.output.open("x") as output:
-        ok = asyncio.run(
-            replay(
-                args.root,
-                args.base_url,
-                args.model,
-                output,
-                seconds=args.seconds,
-                tag=args.tag,
+    a.output.mkdir(parents=True, exist_ok=False)
+    tag = a.tag or uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(dir=a.output) as tmp:
+        path = Path(tmp) / "replay.jsonl"
+        with path.open("w") as out:
+            count = export(a.root, out, a.model, tag)
+        # The aiperf entry point in the AgentX wheel runs custom trace datasets
+        # without the branded CLI's automatic leaderboard scenario preset.
+        endpoint = {
+            "url": a.base_url,
+            "type": "chat",
+            "streaming": True,
+            "wait_for_model_timeout": 0,
+        }
+        if os.environ.get("REPLAY_API_KEY"):
+            endpoint["api_key"] = "${REPLAY_API_KEY}"
+        config = Path(tmp) / "profile.yaml"
+        config.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "2.0",
+                    "benchmark": {
+                        "model": a.model,
+                        "endpoint": endpoint,
+                        "tokenizer": {"name": a.tokenizer, "trust_remote_code": True},
+                        "dataset": {
+                            "type": "file",
+                            "path": str(path.resolve()),
+                            "format": "mooncake_trace",
+                        },
+                        "phases": {
+                            "type": "fixed_schedule",
+                            "requests": count,
+                            "autoOffset": False,
+                        },
+                        "artifacts": {"dir": str(a.output.resolve())},
+                    },
+                }
             )
         )
-    raise SystemExit(0 if ok else 1)
+        subprocess.run(
+            [
+                str(Path(sys.executable).with_name("aiperf")),
+                "profile",
+                "--config",
+                str(config),
+                "--ui-type",
+                "simple",
+            ],
+            check=True,
+        )
+    verify_responses(a.root, a.output, tag)
 
 
 if __name__ == "__main__":

@@ -1,184 +1,150 @@
-"""Freeze a source-clock quick view and a forked 300-turn multimodal cohort."""
+"""Publish full, 15-minute and one-hour Kimi schedules from the same encoded rows."""
 
-import argparse
 import hashlib
 import json
-import os
-import tempfile
-from contextlib import ExitStack
 from collections import defaultdict
-from pathlib import Path
+from datetime import datetime
 
-from cohort import classify, evaluate, read_trace, session_windows
+QUICK_START = (
+    int(datetime.fromisoformat("2026-09-05T14:00:00+08:00").timestamp()) * 1000
+)
+HOUR_START = QUICK_START + 40 * 60_000
+IMAGE_SHA = "820b2516b5462f071df7ff06f620744c81ef7e077adb5ae2906571d32c1fc43d"
 
 
-def dump(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n")
+def jsonl(out, record):
+    print(json.dumps(record, separators=(",", ":")), file=out)
 
 
-def select(rows, entries):
-    ratio = sum(bool(e["images"]) for e in entries) / len(entries)
-    best = None
-    seen = set()
-    for ids, rule in session_windows(rows):
-        key = tuple(ids)
-        if key in seen:
+def hour_indices(rows):
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        if HOUR_START <= row[2] < HOUR_START + 3_600_000:
+            groups[row[1]].append(i)
+    selected = []
+    tokens = 0
+    for session in sorted(groups):
+        ids = groups[session]
+        if max(rows[i][5] for i in ids) >= 278528:
             continue
-        seen.add(key)
-        hits, total = evaluate(rows, ids)
-        if abs(hits / total - 0.92) > 0.001:
-            continue
-        image_requests = sum(bool(entries[i]["images"]) for i in ids)
-        if not 0 < image_requests < len(ids):
-            continue
+        selected.extend(ids)
+        tokens += sum(rows[i][5] for i in ids)
+        if tokens >= 125_000_000:
+            break
+    return sorted(selected)
+
+
+def publish(out, rows):
+    rows.sort(key=lambda r: r[2])
+    if len(rows) != len({r[0] for r in rows}):
+        raise ValueError("Duplicate source request")
+    quick = [
+        i for i, r in enumerate(rows) if QUICK_START <= r[2] < QUICK_START + 900_000
+    ]
+    for name, indices, origin in (
+        ("full", range(len(rows)), rows[0][2]),
+        ("quick900", quick, QUICK_START),
+        ("hour", hour_indices(rows), None),
+    ):
+        root = out / name
+        (root / "k3").mkdir(parents=True)
+        (root / "packs").symlink_to("../packs")
+        origin = rows[indices[0]][2] if origin is None else origin
         groups = defaultdict(list)
-        for i in ids:
-            groups[rows[i][0]["si"]].append(i)
-        if len(groups) < 8 or any(
-            rows[b][0]["j"] != rows[a][0]["j"] + 1
-            for seq in groups.values()
-            for a, b in zip(seq, seq[1:])
+        fin = {}
+        seen = set()
+        hits = total = images = max_images = 0
+        fingerprint = hashlib.sha256()
+        with (
+            (root / "drive.jsonl").open("w") as drive,
+            (root / "payload-index.jsonl").open("w") as payload,
         ):
-            continue
-        same_hits = sum(evaluate(rows, seq)[0] for seq in groups.values())
-        if same_hits / total < 0.90:
-            continue
-        cases = classify([(i, rows[i][0]["si"], rows[i][1]) for i in ids])
-        c = cases["counts"]
-        if not all(c[k] for k in ("extension", "deep_fork", "branch_return")):
-            continue
-        rank = (
-            min(c["branch_return_sessions"], 4),
-            min(c["deep_fork_sessions"], 8),
-            -abs(image_requests / len(ids) - ratio),
-            -abs(hits / total - 0.92),
-        )
-        if best is None or rank > best[0]:
-            best = (
-                rank,
-                ids,
-                dict(rule=rule, same_session_hit_tokens=same_hits, scenarios=cases),
-            )
-    if best is None:
-        raise ValueError("No mixed cohort met the reuse and fork constraints")
-    return best[1:]
-
-
-def summarize(rows, entries, ids):
-    hits, total = evaluate(rows, ids)
-    return dict(
-        requests=len(ids),
-        image_requests=sum(bool(entries[i]["images"]) for i in ids),
-        image_references=sum(entries[i]["images"] for i in ids),
-        max_images=max(entries[i]["images"] for i in ids),
-        max_prompt_tokens=max(rows[i][0]["prompt"] for i in ids),
-        sessions=len({rows[i][0]["si"] for i in ids}),
-        prompt_tokens=total,
-        reusable_tokens=hits,
-        upper_bound_percent=100 * hits / total,
-    )
-
-
-def freeze(full, out, ids, rows, entries, *, portable):
-    first = rows[ids[0]][0]["t0"] if portable else 0
-    fin = json.loads((full / "fin.json").read_bytes())
-    selected = defaultdict(list)
-    ends = {}
-    out.mkdir()
-    if portable:
-        (out / "packs").mkdir()
-
-    with ExitStack() as stack:
-        payloads = stack.enter_context((out / "payload-index.jsonl").open("w"))
-        drive = stack.enter_context((out / "drive.jsonl").open("w"))
-        if portable:
-            sink = stack.enter_context((out / "packs" / "cohort.gz").open("xb"))
-        for i in ids:
-            r, path = rows[i]
-            si, sid, j = r["si"], r["sid"], r["j"]
-            k = f"{si}/{sid}/{j}"
-            ends[k] = fin[k] - first
-            drive.write(
-                json.dumps(dict(r, t0=r["t0"] - first, t1=r["t1"] - first, global_id=i))
-                + "\n"
-            )
-            selected[si].append([0, sid, j, path])
-            e = entries[i].copy()
-            if portable:
-                with (full / "packs" / e["pack"]).open("rb") as src:
-                    src.seek(e["offset"])
-                    data = src.read(e["size"])
-                if len(data) != e["size"]:
-                    raise EOFError(e["pack"])
-                e.update(pack="cohort.gz", offset=sink.tell())
-                sink.write(data)
-            payloads.write(json.dumps(e, separators=(",", ":")) + "\n")
-    dump(out / "fin.json", ends)
-    with (out / "work.jsonl").open("w") as dst, (full / "work.jsonl").open() as src:
-        for group in map(json.loads, src):
-            reqs = selected.pop(group["si"], None)
-            if reqs:
-                dst.write(
-                    json.dumps(dict(group, reqs=reqs), separators=(",", ":")) + "\n"
+            for i in indices:
+                rid, session, ms, duration, ttft, length, pro, k3, entry = rows[i]
+                if (
+                    len(pro) != length // 1408
+                    or len(k3) != length // 768
+                    or min(ttft, duration) < 0
+                ):
+                    raise ValueError("Invalid encoded row")
+                groups[session].append(i)
+                fingerprint.update(bytes.fromhex(rid))
+                total += length
+                images += entry["images"] > 0
+                max_images = max(max_images, entry["images"])
+                cap = (length - 1) // 1408
+                while cap and pro[cap - 1] not in seen:
+                    cap -= 1
+                hits += cap * 1408
+                seen.update(pro)
+            sessions = {s: n for n, s in enumerate(groups)}
+            turns = defaultdict(int)
+            for i in indices:
+                rid, session, ms, duration, ttft, length, _, _, entry = rows[i]
+                si = sessions[session]
+                j = turns[si]
+                turns[si] += 1
+                t0 = (ms - origin) / 1000
+                jsonl(
+                    drive,
+                    {
+                        "si": si,
+                        "sid": 0,
+                        "j": j,
+                        "t0": t0,
+                        "t1": t0 + duration / 1000,
+                        "prompt": length,
+                        "global_id": i,
+                    },
                 )
-    if selected:
-        raise ValueError("Missing session metadata")
-    digest = hashlib.sha256((out / "payload-index.jsonl").read_bytes()).hexdigest()
-    return dict(
-        payload_index_sha256=digest,
-        source_start_s=first,
-        arrival_span_s=rows[ids[-1]][0]["t0"] - rows[ids[0]][0]["t0"],
-    )
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("full", type=Path)
-    p.add_argument("output", type=Path)
-    args = p.parse_args()
-    os.umask(0o077)
-    if args.output.exists():
-        raise FileExistsError(args.output)
-    rows = read_trace(args.full)
-    with (args.full / "payload-index.jsonl").open() as f:
-        entries = list(map(json.loads, f))
-    if len(rows) != len(entries):
-        raise ValueError("Partial payload index")
-    full = summarize(rows, entries, range(len(rows)))
-    quick = [i for i, (r, _) in enumerate(rows) if r["t0"] < 900]
-    ids, selection = select(rows, entries)
-    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
-        stage = Path(tmp) / "views"
-        stage.mkdir()
-        report = {"full": full}
-        profile = json.loads((args.full / "input-profile.json").read_bytes())
-        keys = ("model", "revision", "image_mode", "image_sha256", "image_mime")
-        for name, indices in (("quick900", quick), ("fork300", ids)):
-            path = stage / name
-            stats = summarize(rows, entries, indices)
-            timing = freeze(
-                args.full, path, indices, rows, entries, portable=name == "fork300"
-            )
-            if name == "quick900":
-                # The relative symlink must be resolved from the final directory.
-                (path / "packs").symlink_to(
-                    os.path.relpath(args.full / "packs", args.output / name)
-                )
-            else:
-                dump(
-                    path / "selection.json",
-                    dict(global_ids=indices, **selection, **stats, **timing),
-                )
-            report[name] = dict(stats, **timing)
-            dump(
-                path / "input-profile.json",
-                dict({k: profile[k] for k in keys}, window=name, **report[name]),
-            )
-        report["fork300"].update(selection)
-        dump(stage / "summary.json", report)
-        stage.rename(args.output)
-    print(json.dumps(report))
-
-
-if __name__ == "__main__":
-    main()
+                jsonl(payload, entry)
+                fin[f"{si}/0/{j}"] = t0 + min(ttft, duration) / 1000
+        for path, page, col in ((root, 1408, 6), (root / "k3", 768, 7)):
+            with (path / "work.jsonl").open("w") as dst:
+                for session, ids in groups.items():
+                    jsonl(
+                        dst,
+                        {
+                            "si": sessions[session],
+                            "compact": True,
+                            "global_page_hashes": True,
+                            "page_tokens": page,
+                            "reqs": [
+                                [0, 0, j, rows[i][col]] for j, i in enumerate(ids)
+                            ],
+                        },
+                    )
+        (root / "fin.json").write_text(json.dumps(fin))
+        info = {
+            "window": name,
+            "requests": len(indices),
+            "sessions": len(groups),
+            "prompt_tokens": total,
+            "reusable_tokens": hits,
+            "image_requests": images,
+            "max_images": max_images,
+            "image_sha256": IMAGE_SHA,
+            "request_sha256": fingerprint.hexdigest(),
+            "drive_sha256": hashlib.sha256(
+                (root / "drive.jsonl").read_bytes()
+            ).hexdigest(),
+            "payload_index_sha256": hashlib.sha256(
+                (root / "payload-index.jsonl").read_bytes()
+            ).hexdigest(),
+        }
+        (root / "input-profile.json").write_text(json.dumps(info, indent=2) + "\n")
+        print(json.dumps(info), flush=True)
+        if (
+            name == "hour"
+            and fingerprint.hexdigest()
+            != "bfe030a2e8ccac10fcc83da16863ad3af20a121394c1f5f71bbbd54160c909e4"
+        ):
+            raise ValueError("Changed one-hour request identity or order")
+        if name == "hour" and (len(indices), len(groups), total, hits, images) != (
+            1508,
+            126,
+            125307960,
+            115370112,
+            602,
+        ):
+            raise ValueError("One-hour cohort differs from the reviewed capture")

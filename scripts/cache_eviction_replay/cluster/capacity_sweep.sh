@@ -62,10 +62,6 @@ case ${REPLAY_GPU_PREFIX_READ:-1} in
     1) ;;
     *) echo "expected REPLAY_GPU_PREFIX_READ=0 or 1" >&2; exit 2 ;;
 esac
-if [[ -n ${REPLAY_LIMIT:-} ]]; then
-    [[ $REPLAY_LIMIT =~ ^[1-9][0-9]*$ ]] || { echo "invalid request limit: $REPLAY_LIMIT" >&2; exit 2; }
-    common+=(--limit "$REPLAY_LIMIT")
-fi
 run() {
     local policy=$1 cap=$2 idx=$3 tree=$hybrid
     local d="$root/${policy}-$cap"

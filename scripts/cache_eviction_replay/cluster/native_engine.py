@@ -113,26 +113,21 @@ def build(a, profile, kv, conn, nodes):
     return sched
 
 
-def replay(a, profile, kv, conn, srv, nodes, rows, keys_of, obj_of, ingress, update):
+def replay(
+    a, profile, kv, conn, srv, nodes, rows, turns, keys_of, obj_of, ingress, update
+):
     from wall_queue import RankQueues
 
     queues = RankQueues(nodes, a.instance, a.host, (a.base_port, a.base_port + 1))
     sched = build(a, profile, kv, conn, nodes)
     bt = profile["block_tokens"]
     options = SamplingParams(temperature=0.0, max_tokens=1)
-    incoming = []
-    next_turn = {}
-    last = {}
+    ingress_cost = ingress["seconds_per_input_token"]
+    incoming = [(at + rows[n]["prompt"] * ingress_cost, n) for at, n in turns.initial]
+    heapq.heapify(incoming)
     requests = {}
     dump = {}
     finished = set()
-    for n, row in enumerate(rows):
-        session = (row["si"], row["sid"])
-        if session in last:
-            next_turn[last[session]] = n
-        else:
-            heapq.heappush(incoming, (row["engine_ready"], n))
-        last[session] = n
     jobs = []
     waiting_io = []
     gpu_end = 0.0
@@ -166,8 +161,6 @@ def replay(a, profile, kv, conn, srv, nodes, rows, keys_of, obj_of, ingress, upd
             sched.add_request(req)
 
     while incoming or jobs or waiting_io or sched.has_requests():
-        if now > 900 or step_count > 20000:
-            raise RuntimeError(f"native scheduler cutoff {now=} {step_count=}")
         queues.pace(now)
         add_arrivals()
         while len(jobs) < 2 and sched.should_schedule():
@@ -267,21 +260,15 @@ def replay(a, profile, kv, conn, srv, nodes, rows, keys_of, obj_of, ingress, upd
                 n = int(rid)
                 if rid not in sched.requests and rid not in finished:
                     finished.add(rid)
-                    if n in next_turn:
-                        child = next_turn[n]
+                    for at, child in turns.complete(n, now):
                         heapq.heappush(
-                            incoming,
-                            (
-                                max(now, rows[child]["t0"])
-                                + rows[child]["prompt"]
-                                * ingress["seconds_per_input_token"],
-                                child,
-                            ),
+                            incoming, (at + rows[child]["prompt"] * ingress_cost, child)
                         )
         elif incoming:
             now = max(now, incoming[0][0])
         else:
             raise RuntimeError("native scheduler stalled without an executor event")
+    turns.verify()
     assert len(dump) == len(rows) == len(finished) and not conn.error
     st["worker_rpcs"] = queues.finish()
     conn.on_saved_through(queues.last_step)

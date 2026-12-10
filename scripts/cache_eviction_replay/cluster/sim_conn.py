@@ -32,6 +32,7 @@ from dataclasses import replace
 from pegaflow.connector_v2 import layout as layout_mod
 from pegaflow.connector_v2 import semantics as sem
 from transport_audit import check_transport
+from turns import Turns
 
 BT = 640
 HB = BT // 64
@@ -838,7 +839,6 @@ def run(resources):
         default=1 / 64,
         help="object and pool bytes are multiplied by this",
     )
-    ap.add_argument("--limit", type=int, default=0, help="only the first N requests")
     ap.add_argument(
         "--exe",
         default="../descriptor-build/hybrid-prefix-eviction/pegaflow-server",
@@ -1021,16 +1021,9 @@ def run(resources):
             )
     reqs.sort(key=lambda r: r["t0"])
     if split:
-        # HTTP dispatch precedes completion-schema validation and the EngineCore IPC.
         ingress_profile = json.loads(
             Path(__file__).with_name("ingress.json").read_text()
         )
-        for row in reqs:
-            row["engine_ready"] = (
-                row["t0"] + row["prompt"] * ingress_profile["seconds_per_input_token"]
-            )
-    if a.limit:
-        reqs = reqs[: a.limit]
     fin = json.load(open(a.fin)) if a.fin else {}
     timing = json.load(open(a.timing_profile)) if a.timing_profile else None
     router = PrefixRouter(a.p, BT)
@@ -1071,22 +1064,38 @@ def run(resources):
         r = reqs[n]
         return "%d/%d/%d" % (r["si"], r["sid"], r["j"])
 
-    node_of = [0] * len(reqs)
-    inflight = []
-    for n, r in enumerate(reqs):
-        if recorded:
-            node_of[n] = recorded[rid_of(n)]["p"]
-        else:
-            while inflight and inflight[0][0] <= r["t0"]:
-                router.release(heapq.heappop(inflight)[1])
-            node_of[n] = router.pick(keys_of(n), r["prompt"], r["t0"])
-            t_end = max(fin.get(rid_of(n), r["t1"]), r["t0"])
-            heapq.heappush(inflight, (t_end, node_of[n]))
+    full_span = full.group.block_tokens if pro else BT
+    reserved_states = 2 * len(GROUPS)
+    if native_config is not None:
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
+        reserved_states = sum(
+            MambaManager.max_allocated_blocks_per_request(
+                group.manager_config, group.block_size, False, None
+            )
+            for group in native_config.kv_cache_groups
+            if group.manager_cls is MambaManager
+        )
+    oversized = {
+        n
+        for n, row in enumerate(reqs)
+        if (row["prompt"] + full_span - 1) // full_span + reserved_states > a.gpu - 1
+    }
+    node_of = [0] * len(reqs)
     ends = [
         row.get("prefill_done", fin.get(rid_of(n), row["t1"]))
         for n, row in enumerate(reqs)
     ]
+    if recorded:
+        node_of = [recorded[rid_of(n)]["p"] for n in range(len(reqs))]
+    elif not split:
+        inflight = []
+        for at, n in Turns(reqs, a.log).projected_arrivals(reqs):
+            while inflight and inflight[0][0] <= at:
+                router.release(heapq.heappop(inflight)[1])
+            r = reqs[n]
+            node_of[n] = router.pick(keys_of(n), r["prompt"], at)
+            heapq.heappush(inflight, (at + max(0, ends[n] - r["t0"]), node_of[n]))
 
     route_digest = hashlib.sha256()
     for n, row in enumerate(reqs):
@@ -1122,12 +1131,11 @@ def run(resources):
     res_dir = tempfile.mkdtemp(prefix=".workers-", dir=a.server_logs)
     try:
         warm_n = int(len(reqs) * a.warm)
+        turns = Turns(reqs, a.log)
         heaps = [[] for _ in range(a.p)]
-        for n, row in enumerate(reqs):
+        for at, n in turns.initial:
             if not split:
-                heaps[node_of[n]].append((row["t0"], 6, n))
-        for h in heaps:
-            heapq.heapify(h)
+                heapq.heappush(heaps[node_of[n]], (at, 6, n))
 
         INF = float("inf")
         ctx = mp.get_context("fork")
@@ -1191,6 +1199,7 @@ def run(resources):
                     srv,
                     nodes,
                     reqs,
+                    turns,
                     keys_of,
                     obj_of,
                     ingress_profile,
@@ -1311,7 +1320,7 @@ def run(resources):
                             st["rechecked_misses"] += 1
                             st["miss_to_hit"] += int(ext_tok > 0)
                         st["lookup_wall_seconds"] += time.monotonic() - wall
-                    t_end = max(r.get("prefill_done", fin.get(rid, r["t1"])), now)
+                    t_end = max(ends[n] + r["dispatch"] - r["t0"], now)
                     ext_b = ext_tok // BT
                     if timing and waiting and not previous and t_end > now:
                         delay = next(
@@ -1342,19 +1351,13 @@ def run(resources):
                     # vLLM gates admission on the whole input fitting, then
                     # allocates it in chunks. Keep room for chunks already in flight.
                     pages = (L + BT - 1) // BT
-                    reserved_pages = (
-                        (L + full.group.block_tokens - 1) // full.group.block_tokens
-                        if pro
-                        else pages
-                    )
-                    needed = reserved_pages + 2 * len(GROUPS)
+                    reserved_pages = (L + full_span - 1) // full_span
+                    needed = reserved_pages + reserved_states
                     future = sum(
                         e["reserved"] + (len(GROUPS) if not e.get("progress") else 0)
                         for e in pend.values()
                     )
                     used = gpu.active_blocks
-                    if needed > gpu.capacity:
-                        raise ValueError(f"request {rid} cannot fit in the GPU pool")
                     excess = used + future + needed - gpu.capacity
                     if pend and excess > 0:
                         shared = sum(
@@ -1496,7 +1499,7 @@ def run(resources):
                             budget = schedule_chunk(n, budget, scheduled)
                             if not budget:
                                 break
-                        candidates = sorted(waiting_reqs)
+                        candidates = list(waiting_reqs)
                         for position, n in enumerate(candidates):
                             if not budget:
                                 break
@@ -1588,12 +1591,18 @@ def run(resources):
                                 h, (max(now, reqs[n].get("release", now)), 0, n)
                             )
 
+                responses = []
+
                 def free_producer(n, now):
+                    decode = max(0.0, reqs[n]["t1"] - ends[n])
+                    heapq.heappush(h, (now + decode, 5, n))
+
                     ent = pend.pop(n)
                     gpu.manager.free(ent["gpu_req"])
                     native_requests.pop(n)
 
                 def step_events(lim):
+                    nonlocal tot
                     while h and h[0][0] < lim:
                         now = h[0][0]
                         while h and h[0][0] == now:
@@ -1612,17 +1621,45 @@ def run(resources):
                                 release_notifications.clear()
                             elif kind == 4:
                                 finish_load(n)
+                            elif kind == 5:
+                                responses.append((n, now))
+                            elif n in oversized:
+                                r = reqs[n]
+                                st["prompt"] += r["prompt"]
+                                if n >= warm_n:
+                                    tot += r["prompt"]
+                                if a.dump:
+                                    dump_node.append(
+                                        {
+                                            **{
+                                                k: r[k]
+                                                for k in ("si", "sid", "j", "prompt")
+                                            },
+                                            "n": n,
+                                            "node": node,
+                                            "t": now,
+                                            "lb": 0,
+                                            "rb": 0,
+                                            "status": "exceeds_gpu_capacity",
+                                        }
+                                    )
+                                responses.append((n, now))
                             else:
+                                reqs[n]["dispatch"] = now
                                 waiting_reqs[n] = None
                         dispatch(now)
                     if not h and (batches or waiting_reqs or pend):
                         raise RuntimeError("replay stopped with unscheduled requests")
 
                 while True:
-                    channel.send(h[0][0] if h else INF)
-                    limit = channel.recv()
-                    if limit is None:
+                    channel.send((h[0][0] if h else INF, responses))
+                    responses.clear()
+                    message = channel.recv()
+                    if message is None:
                         break
+                    limit, arrivals = message
+                    for at, n in arrivals:
+                        heapq.heappush(h, (at, 6, n))
                     step_events(limit)
 
                 if prefetch or completed_probes:
@@ -1671,7 +1708,8 @@ def run(resources):
                 not pro
                 and a.policy == "stride"
                 and hasattr(conn, "_send_lookup_signal")
-                and rpc.lookup_signals != node_of.count(i)
+                and rpc.lookup_signals
+                != node_of.count(i) - sum(node_of[n] == i for n in oversized)
             ):
                 raise ValueError(
                     f"adaptive lookup feedback missing on P{i}: {rpc.lookup_signals} successful signals"
@@ -1720,7 +1758,10 @@ def run(resources):
                 child.close()
                 workers.append(proc)
                 channels.append(parent)
+            pending_arrivals = [[] for _ in range(a.p)]
             next_times = [next_event(node) for node in range(a.p)]
+            if not split:
+                next_times = [at for at, _ in next_times]
             t_cur = min(next_times)
             ready = last_progress = time.monotonic()
             final_time = max(ends, default=0.0)
@@ -1746,8 +1787,6 @@ def run(resources):
             cuts = iter(() if split else (360, 600, 840))
             cut = next(cuts, None)
             while t_cur < INF:
-                if split and t_cur >= 900:
-                    raise RuntimeError("unfinished sessions at the 900s hard cutoff")
                 while cut is not None and t_cur >= cut:
                     take_snapshot(str(cut), cut)
                     cut = next(cuts, None)
@@ -1763,18 +1802,35 @@ def run(resources):
                 limit = t_cur + (a.window if a.window > 0 else 1e-6)
                 # An idle node cannot generate an earlier event until its
                 # next local event runs. Its RDMA server stays available.
-                if split:
-                    limit = min(limit, 900)
                 if cut is not None:
                     limit = min(limit, cut)
                 active = [node for node, t in enumerate(next_times) if t < limit]
                 for node in active:
-                    channels[node].send(limit)
+                    channels[node].send(
+                        limit if split else (limit, pending_arrivals[node])
+                    )
+                    pending_arrivals[node] = []
                 for node in active:
-                    next_times[node] = next_event(node)
+                    reply = next_event(node)
+                    if split:
+                        next_times[node] = reply
+                        continue
+                    next_times[node], completed = reply
+                    for n, end in completed:
+                        for at, child in turns.complete(n, end):
+                            pending_arrivals[node_of[child]].append(
+                                (max(limit, at), child)
+                            )
+                for node, arrivals in enumerate(pending_arrivals):
+                    if arrivals:
+                        next_times[node] = min(
+                            next_times[node], min(at for at, _ in arrivals)
+                        )
                 rounds += 1
                 wakeups += len(active)
                 t_cur = max(limit, min(next_times))
+            if not split:
+                turns.verify()
             drained = time.monotonic()
             for channel in channels:
                 channel.send(None)
@@ -1876,6 +1932,7 @@ def run(resources):
                     chunk=a.chunk,
                     max_num_seqs=a.max_num_seqs,
                     requests=len(reqs),
+                    exceeds_gpu_capacity=len(oversized),
                     prompt_tok=tot,
                     local_pct=round(100 * loc / tot, 2),
                     ext_pct=round(100 * ext / tot, 2),

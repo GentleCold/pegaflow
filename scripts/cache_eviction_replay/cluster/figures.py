@@ -21,6 +21,7 @@ TIERS = {
     "ram": ("#23837D", "本机 RAM"),
     "rdma": ("#91C4C1", "对端 RDMA"),
     "miss": ("#e9eef1", "未命中"),
+    "unserved": ("#d5a5a0", "超出单请求 GPU 容量"),
 }
 SPACE = {
     "useful": ("#2a8b70", "可恢复且后续前缀包含"),
@@ -94,16 +95,22 @@ def hits(index, model, dest):
     )
     sample = index[model, "kimi", "A", CAPS[0]]
     blocks = sample["gpu_blocks"]
-    scope = "前 15 分钟" if sample["window"] == "quick" else "全量"
+    scope = "Kimi 15 分钟 / AgentX 全量" if sample["window"] == "quick" else "全量"
     runtime = sample["replay_vllm"]
     heading(
         fig,
         f"{MNAME[model]}　{scope}请求的前缀命中分布",
         f"vLLM {runtime}  ·  8 个 TP8 副本  ·  DCP1  ·  {blocks:,} GPU blocks / 副本  ·  开启 GPU 前缀复用与前缀感知路由  ·  容量单位为十进制 GB / 副本",
     )
+    tiers = {
+        k: v
+        for k, v in TIERS.items()
+        if k != "unserved"
+        or any(r["unserved"] for r in index.values() if r["model"] == model)
+    }
     legend(
         fig,
-        TIERS,
+        tiers,
         0.862,
         [Line2D([], [], ls="--", lw=1.5, c=ORACLE, label="串行内容上界")],
     )
@@ -113,7 +120,7 @@ def hits(index, model, dest):
             ax = axes[i, j]
             axis(ax)
             cells = [index[model, trace, a, cap] for a in ARMS]
-            stack(ax, cells, TIERS, "input_tokens")
+            stack(ax, cells, tiers, "input_tokens")
             ax.axhline(
                 pct(first["content_ceiling_tokens"], first["input_tokens"]),
                 color=ORACLE,
@@ -265,12 +272,12 @@ def effective(index, dest):
     save(fig, dest / "03-effective-residency.png")
 
 
-def fork(dest, alignment):
+def hour(dest, alignment):
     fig, ax = plt.subplots(figsize=(12.6, 7.3))
     fig.subplots_adjust(left=0.091, right=0.971, top=0.735, bottom=0.30)
     heading(
         fig,
-        "双机 TP8　300 条会话请求的外存命中率",
+        "双机 TP8　一小时会话负载的外存命中率",
         "Kimi-K3.1-Pro + DSpark  ·  vLLM 0.35.0  ·  一副本，两台各四卡  ·  DCP1  ·  GPU 跨请求前缀读取关闭",
     )
     colors = ["#355975", "#23837d", "#8bbfba"]
@@ -325,25 +332,25 @@ def fork(dest, alignment):
     fig.text(
         0.043,
         0.154,
-        f"每档五次独立冷启，条形为均值，误差线为最小至最大值。300 条、8 个会话，共 {alignment['input_tokens']:,} 个输入 token。",
+        f"每档五次独立冷启，条形为均值，误差线为最小至最大值。{alignment['requests']:,} 条、{alignment['sessions']} 个会话，共 {alignment['input_tokens']:,} 个输入 token。",
         fontsize=10.5,
         color=INK,
     )
     fig.text(
         0.043,
         0.109,
-        "含图请求 87 条，共 197 个图片位置。原始到达时序，会话内逐轮提交。",
+        "按归档发送时间到达，同会话等待上一轮完成。",
         fontsize=10.5,
         color=MUTED,
     )
     fig.text(
         0.043,
         0.064,
-        "原生 AsyncScheduler，双端各两个 NUMA 池、共八个保存 rank。计算与复制使用耗时模型；900 秒截止。",
+        "原生 AsyncScheduler，双端各两个 NUMA 池、共八个保存 rank。计算与复制使用耗时模型；按会话等到上轮完成。",
         fontsize=10.5,
         color=MUTED,
     )
-    save(fig, dest / "04-fork300-external-hits.png")
+    save(fig, dest / "04-hour-external-hits.png")
 
 
 def save(fig, path):
@@ -367,7 +374,7 @@ def main():
     for model in ("pro", "k3"):
         hits(index, model, args.dest)
     effective(index, args.dest)
-    fork(args.dest, json.loads((args.scored.parent / "fork300.json").read_text()))
+    hour(args.dest, json.loads((args.scored.parent / "hour.json").read_text()))
 
 
 if __name__ == "__main__":

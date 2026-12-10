@@ -1,22 +1,23 @@
 """Run the mixed-input 8P and split-TP8 comparisons on the prepared replay host."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
-from concurrent.futures import ThreadPoolExecutor
 import fcntl
-from itertools import product
+import hashlib
 import json
 import os
-from pathlib import Path
-from queue import Empty, Queue
-from threading import Lock
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from itertools import product
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Lock
 
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
-DATA = BASE / "k31-fixed-png-128"
+DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1"))
 BUILDS = BASE / "pr480-e7d9c4d0-full"
 SPLIT = BASE / "pr480-tp8-numa-recheck"
 STUDY = BASE / "align-2026-12-07"
@@ -25,20 +26,47 @@ CAPS = (62.5, 125, 250, 500, 1000, 2000)
 
 
 def inputs(model, trace, window="full"):
-    if model == "fork":
-        return (DATA / "views/fork300",) * 2
-    if trace == "agentx":
-        return (BASE / ("agentx-k3" if model == "k3" else "agentx-k31") / "inputs",) * 2
-    drive = DATA / ("views/quick900" if window == "quick" else "full")
-    work = DATA / "k3-layout" if model == "k3" else drive
-    if model == "k3" and window == "quick":
-        work = work / "quick900"
-    return work, drive
+    view = (
+        "hour"
+        if model == "hour"
+        else "quick900"
+        if trace == "kimi" and window == "quick"
+        else "full"
+    )
+    root = DATA / trace / view
+    return (root / "k3" if model == "k3" else root), root
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1048576), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def input_manifest(window):
+    files = set()
+    for model, trace in (
+        ("pro", "kimi"),
+        ("k3", "kimi"),
+        ("hour", "kimi"),
+        ("pro", "agentx"),
+        ("k3", "agentx"),
+    ):
+        work, drive = inputs(model, trace, window)
+        files.add(work / "work.jsonl")
+        files.update(
+            drive / f
+            for f in ("drive.jsonl", "fin.json", "turn-plan.json", "input-profile.json")
+        )
+
+    return {str(p.relative_to(DATA)): digest(p) for p in sorted(files)}
 
 
 @contextmanager
 def free_ports(servers):
-    directory = DATA / "runs/port-locks"
+    directory = BASE / "agentx-session-v1/runs/port-locks"
     directory.mkdir(parents=True, exist_ok=True)
     # Keep listeners below the host's range for ephemeral client connections.
     for slot in range(8, 325):
@@ -63,10 +91,10 @@ def free_ports(servers):
 
 def launch(cell, out, window):
     model, trace, arm, cap, rep = cell
-    fork = model == "fork"
+    split = model == "hour"
     policy = "stride" if arm == "C" else "base"
     folder = (
-        out / ("fork-repeats/" + str(rep) if fork else "cells") / model / trace / arm
+        out / ("hour-repeats/" + str(rep) if split else "cells") / model / trace / arm
     )
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / f".{cap}.lock").open("a") as owner:
@@ -85,11 +113,11 @@ def launch(cell, out, window):
             REPLAY_NO_FORK_PROTECTION="1",
             REPLAY_DCP="1",
             REPLAY_PRO_DEMAND=str(int(arm != "A")),
-            REPLAY_GPU_PREFIX_READ=str(int(not fork)),
+            REPLAY_GPU_PREFIX_READ=str(int(not split)),
             REPLAY_HISTORICAL_K3=str(int(model == "k3")),
-            REPLAY_SPLIT=str(int(fork)),
-            REPLAY_BIN_DIR=str(SPLIT / "copy-phase/bin" if fork else BUILDS / "bin"),
-            REPLAY_CONNECTOR_DIR=str((SPLIT if fork else BUILDS) / "overlay"),
+            REPLAY_SPLIT=str(int(split)),
+            REPLAY_BIN_DIR=str(SPLIT / "copy-phase/bin" if split else BUILDS / "bin"),
+            REPLAY_CONNECTOR_DIR=str((SPLIT if split else BUILDS) / "overlay"),
             PYTHONPATH=str(HERE.parent),
             K31_PYTHON=str(
                 STUDY / "policy-study/k31-pro/runtime/vllm-0.35.0/bin/python"
@@ -101,7 +129,7 @@ def launch(cell, out, window):
         )
         if arm == "A":
             env["REPLAY_512_CONTROL"] = "1"
-        if fork:
+        if split:
             for name in (
                 "PP1_CLOCK",
                 "GB300_SLOTS",
@@ -110,10 +138,8 @@ def launch(cell, out, window):
                 "LOCAL_SERVERS",
             ):
                 env["REPLAY_" + name] = "1"
-        elif window == "quick" and trace == "agentx":
-            env["REPLAY_LIMIT"] = "3956"
         with (
-            free_ports(2 if fork else 8) as slot,
+            free_ports(2 if split else 8) as slot,
             (folder / f"{cap}.log").open("w") as log,
         ):
             env["REPLAY_PORT_SLOT"] = str(slot)
@@ -131,7 +157,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     p.add_argument("--jobs", type=int, default=12)
-    p.add_argument("--fork-jobs", type=int, default=9)
+    p.add_argument("--split-jobs", type=int, default=9)
     p.add_argument("--window", choices=("full", "quick"), default="full")
     args = p.parse_args()
     out = args.output.resolve()
@@ -140,7 +166,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     selected = list(product(("pro", "k3"), ("kimi", "agentx"), "ABC", CAPS, (1,)))
     split = [
-        ("fork", "kimi", a, c, r)
+        ("hour", "kimi", a, c, r)
         for r, c, a in product(range(1, 6), (24, 48, 96), "ABC")
     ]
     plan = {
@@ -148,7 +174,7 @@ def main():
         "k3_vllm": "0.35.0",
         "gpu_kv_budget_bytes_per_rank": GPU_KV_BYTES_PER_RANK,
         "cells": selected + split,
-        "input_manifest": (DATA / "simulation.sha256").read_text(),
+        "input_manifest": input_manifest(args.window),
     }
     plan_file = out / "plan.json"
     spec = json.dumps(plan, indent=2)
@@ -176,9 +202,9 @@ def main():
                 errors.append((c, str(exc)))
                 note("FAILED", c, str(exc))
 
-    with ThreadPoolExecutor(args.jobs + args.fork_jobs) as pool:
+    with ThreadPoolExecutor(args.jobs + args.split_jobs) as pool:
         futures = []
-        for cells, jobs in ((selected, args.jobs), (split, args.fork_jobs)):
+        for cells, jobs in ((selected, args.jobs), (split, args.split_jobs)):
             q = Queue()
             for c in cells:
                 q.put(c)
