@@ -2,12 +2,17 @@
 
 from threading import Event
 
-import numpy as np
-from pegaflow.connector_v2.worker import Worker, _NsGeometry
+from pegaflow.connector_v2.worker import Worker
 
 
 class Forward(Event):
     synchronize = Event.wait
+
+
+class ReplayWorker(Worker):
+    # Every replay block aliases the same synthetic region and per-namespace spans.
+    def _spans(self, i, block_ids):
+        return 0, [self.spans[i]] * len(block_ids)
 
 
 class SaveRpc:
@@ -40,30 +45,36 @@ class RankWorkers:
         for node in nodes:
             for rank, client in enumerate(node.rank_clients):
                 rpc = SaveRpc(client, node)
-                worker = Worker(
+                worker = ReplayWorker(
                     node.layout, rpc, instance, rank, rank, None, lambda: self.ready
                 )
-                for span in node.spans:
-                    pairs = np.frombuffer(span, dtype="<u8").reshape(-1, 2)
-                    worker._geo.append(
-                        _NsGeometry(
-                            0,
-                            pairs[:, 0],
-                            np.zeros(len(pairs), dtype="<u8"),
-                            pairs[:, 1],
-                        )
-                    )
+                worker.spans = node.spans
                 self.workers.append((node, rank, rpc, worker))
 
     def submit(self, plan):
         self.ready = Forward()
         self.last_step = plan.step
+        counts = {}
+        for gid, _, _ in plan.saves:
+            counts[gid] = counts.get(gid, 0) + 1
         for node, rank, _, worker in self.workers:
             worker.save(plan)
-            for gid, _, _ in plan.saves:
+            for gid, count in counts.items():
                 if node.layout.namespaces[gid].roles[rank][1]:
-                    node.rank_saves[rank][gid] += 1
+                    node.rank_saves[rank][gid] += count
         return self.ready
+
+    def wait_for_saves(self):
+        # All forward events for these submissions have already fired.
+        for _, rank, rpc, worker in self.workers:
+            target = worker._submitted
+            with worker._cv:
+                if not worker._cv.wait_for(
+                    lambda: worker._completed >= target, timeout=worker.SHUTDOWN_FLUSH_S
+                ):
+                    raise TimeoutError(f"rank {rank} did not finish save {target}")
+            if rpc.error:
+                raise rpc.error
 
     def through(self):
         return min(worker.saved_through() for _, _, _, worker in self.workers)

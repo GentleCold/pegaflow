@@ -212,6 +212,13 @@ class Replica:
 
     def schedule(self, now):
         while len(self.jobs) < 2 and self.sched.should_schedule():
+            if self.conn.has_pending_saves() and not (
+                self.sched.has_unfinished_requests()
+                or self.sched.has_finished_requests()
+            ):
+                if self.jobs:
+                    break
+                self.queues.wait_for_saves()
             result = self.sched.schedule()
             if self.conn.error:
                 raise self.conn.error
