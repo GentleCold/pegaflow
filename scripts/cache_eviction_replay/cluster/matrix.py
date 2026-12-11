@@ -1,4 +1,4 @@
-"""Run the mixed-input 8P and split-TP8 comparisons on the prepared replay host."""
+"""Run the replay matrix on the 8P and cross-node TP8 deployments."""
 
 import argparse
 import fcntl
@@ -19,24 +19,24 @@ from replay_clock import CLOCK
 
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
-DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1/inputs"))
+DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1/views"))
 RUNTIME = Path(os.environ.get("REPLAY_RUNTIME", BASE / "agentx-session-v1/runtimes"))
-HOUR_CAPS = (48, 96, 192)
 STUDY = BASE / "align-2026-12-07"
 GPU_KV_BYTES_PER_RANK = 26_789_081_088
-CAPS = (62.5, 125, 250, 500, 1000, 2000)
+# name: (replicas, servers per replica, native GPU prefix read, GB per server)
+DEPLOYMENTS = {
+    "8p": (8, 1, True, (192, 384, 576, 768, 960)),
+    "tp8": (1, 2, False, (48, 96, 144, 192)),
+}
+MODELS = ("pro", "k3")
+TRACES = ("kimi", "agentx")
+# A: #480. T: A + resident tail. TB: T + byte-bounded reclaim. B: #481. C: #482.
+ARMS = ("A", "T", "TB", "B", "C")
+BYTE_BOUNDED = ("TB", "B", "C")
 
 
-def inputs(model, trace, window="full"):
-    view = (
-        "hour"
-        if model == "hour"
-        else "quick900"
-        if trace == "kimi" and window == "quick"
-        else "full"
-    )
-    root = DATA / trace / view
-    return (root / "k3" if model == "k3" else root), root
+def view(deployment, trace):
+    return DATA / trace / deployment
 
 
 def digest(path):
@@ -45,38 +45,6 @@ def digest(path):
         for block in iter(lambda: f.read(1048576), b""):
             h.update(block)
     return h.hexdigest()
-
-
-def verify_runtime(arm):
-    directory = RUNTIME / arm / "bin/hybrid-prefix-eviction"
-    manifest = directory / "verified.sha256"
-    entries = [line.split() for line in manifest.read_text().splitlines()]
-    expected = {"engine.desc", "pegaflow-server", "pegaflow-metaserver"}
-    if not expected.issubset(name for _, name in entries):
-        raise ValueError(f"Incomplete replay runtime manifest for {arm}")
-    for checksum, name in entries:
-        if digest(directory / name) != checksum:
-            raise ValueError(f"Replay runtime checksum mismatch for {arm}/{name}")
-    return digest(manifest)
-
-
-def input_manifest(window):
-    files = set()
-    for model, trace in (
-        ("pro", "kimi"),
-        ("k3", "kimi"),
-        ("hour", "kimi"),
-        ("pro", "agentx"),
-        ("k3", "agentx"),
-    ):
-        work, drive = inputs(model, trace, window)
-        files.add(work / "work.jsonl")
-        files.update(
-            drive / f
-            for f in ("drive.jsonl", "fin.json", "turn-plan.json", "input-profile.json")
-        )
-
-    return {str(p.relative_to(DATA)): digest(p) for p in sorted(files)}
 
 
 @contextmanager
@@ -104,13 +72,11 @@ def free_ports(servers):
     raise RuntimeError("No free replay port group")
 
 
-def launch(cell, out, window):
-    model, trace, arm, cap, rep = cell
-    split = model == "hour"
+def launch(cell, out, reclaim_bytes):
+    deployment, model, trace, arm, cap = cell
+    replicas, servers, gpu_read, _ = DEPLOYMENTS[deployment]
     policy = "stride" if arm == "C" else "base"
-    folder = (
-        out / ("hour-repeats/" + str(rep) if split else "cells") / model / trace / arm
-    )
+    folder = out / deployment / model / trace / arm
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / f".{cap}.lock").open("a") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX)
@@ -119,7 +85,8 @@ def launch(cell, out, window):
             return
         if leaf.exists():
             leaf.rename(leaf.with_name(leaf.name + ".failed-" + str(time.time_ns())))
-        work, drive = inputs(model, trace, window)
+        root = view(deployment, trace)
+        profile = json.loads((root / "input-profile.json").read_text())
         env = {k: v for k, v in os.environ.items() if not k.startswith("REPLAY_")}
         env.update(
             OMP_NUM_THREADS="1",
@@ -127,13 +94,13 @@ def launch(cell, out, window):
             MKL_NUM_THREADS="1",
             REPLAY_DCP="1",
             REPLAY_INPUT_CACHE=str(out / ".inputs"),
-            REPLAY_PRO_DEMAND=str(int(arm != "A")),
-            REPLAY_GPU_PREFIX_READ=str(int(not split)),
+            REPLAY_MAX_RECLAIM_BYTES=str(reclaim_bytes) if arm in BYTE_BOUNDED else "",
+            REPLAY_GPU_PREFIX_READ=str(int(gpu_read)),
             REPLAY_HISTORICAL_K3=str(int(model == "k3")),
-            REPLAY_REPLICAS="1" if split else "8",
-            REPLAY_SERVERS_PER_REPLICA="2" if split else "1",
-            REPLAY_RECORDED_TAIL=str(int(model != "hour")),
-            REPLAY_MAX_MODEL_LEN="278528" if model == "hour" else "1048576",
+            REPLAY_REPLICAS=str(replicas),
+            REPLAY_SERVERS_PER_REPLICA=str(servers),
+            REPLAY_CONCURRENCY=str(profile["concurrency"]),
+            REPLAY_MAX_MODEL_LEN=str(profile["max_prompt"]),
             REPLAY_BIN_DIR=str(RUNTIME / arm / "bin"),
             REPLAY_CONNECTOR_DIR=str(RUNTIME / arm / "python"),
             PYTHONPATH=str(HERE.parent),
@@ -141,14 +108,15 @@ def launch(cell, out, window):
                 STUDY / "policy-study/k31-pro/runtime/vllm-0.35.0/bin/python"
             ),
             K31_PROFILE_DIR=str(STUDY / "research/k31-profile"),
-            K31_INPUT_DIR=str(drive),
-            K3_INPUT_DIR=str(work),
-            K3_DRIVE_DIR=str(drive),
+            K31_INPUT_DIR=str(root),
+            K3_INPUT_DIR=str(root / "k3"),
+            K3_DRIVE_DIR=str(root),
         )
-        if split:
+        if servers > 1:
+            # The patched server pins each pod's ranks as the GB300 pair does.
             env["REPLAY_GB300_PAIR_NUMA"] = "1"
         with (
-            free_ports(2 if split else 8) as slot,
+            free_ports(replicas * servers) as slot,
             (folder / f"{cap}.log").open("w") as log,
         ):
             env["REPLAY_PORT_SLOT"] = str(slot)
@@ -165,25 +133,38 @@ def launch(cell, out, window):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
-    p.add_argument("--jobs", type=int, default=12)
-    p.add_argument("--split-jobs", type=int, default=9)
-    p.add_argument("--window", choices=("full", "quick"), default="full")
-    p.add_argument("--deployment", choices=("all", "hour", "8p"), default="all")
+    p.add_argument("--jobs", type=int, default=12, help="concurrent 8P cells")
+    p.add_argument("--tp8-jobs", type=int, default=12)
+    p.add_argument("--deployments", nargs="+", default=list(DEPLOYMENTS))
+    p.add_argument("--models", nargs="+", default=list(MODELS))
+    p.add_argument("--traces", nargs="+", default=list(TRACES))
+    p.add_argument("--arms", nargs="+", default=list(ARMS), choices=ARMS)
+    p.add_argument(
+        "--max-reclaim-gib",
+        type=int,
+        default=4,
+        help="bytes per pressure reclaim pass of the byte-bounded arms",
+    )
+    p.add_argument("--caps", nargs="+", type=int, help="GB per server")
     args = p.parse_args()
-    if args.jobs < 1 or args.split_jobs < 1:
-        p.error("worker counts must be positive")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     lock = (out / "matrix.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    selected = list(product(("pro", "k3"), ("kimi", "agentx"), "ABC", CAPS, (1,)))
-    split = [
-        ("hour", "kimi", a, c, r) for r, c, a in product(range(1, 6), HOUR_CAPS, "ABC")
-    ]
+    cells = {
+        d: [
+            (d, model, trace, arm, cap)
+            for model, trace, cap, arm in product(
+                args.models, args.traces, args.caps or DEPLOYMENTS[d][3], args.arms
+            )
+            # Two-server placement uses the recorded K3.1-Pro shard namespaces.
+            if not (d == "tp8" and model == "k3")
+        ]
+        for d in args.deployments
+    }
     plan = {
-        "window": args.window,
         "arms": {
-            arm: (RUNTIME / arm / "revision").read_text().strip() for arm in "ABC"
+            arm: (RUNTIME / arm / "revision").read_text().strip() for arm in args.arms
         },
         "driver_sha256": {
             str(path.relative_to(HERE.parent)): digest(path)
@@ -196,27 +177,29 @@ def main():
                     HERE.parent / "k31_layout.py",
                 ]
             )
-            if not path.name.startswith(".") and path.name not in ("figures.py", "score.py")
+            if path.name != "figures.py"
         },
-        "runtime_sha256": {arm: verify_runtime(arm) for arm in "ABC"},
         "scheduler": "vllm.AsyncScheduler",
         "clock": CLOCK,
-        "k3_vllm": "0.35.0",
+        "max_reclaim_bytes": args.max_reclaim_gib << 30,
         "gpu_kv_budget_bytes_per_rank": GPU_KV_BYTES_PER_RANK,
-        "cells": selected + split,
-        "input_manifest": input_manifest(args.window),
+        "views": {
+            f"{trace}/{d}": json.loads(
+                (view(d, trace) / "input-profile.json").read_text()
+            )
+            for d in args.deployments
+            for trace in args.traces
+        },
     }
-    plan_file = out / "plan.json"
-    spec = json.dumps(plan, indent=2)
-    if plan_file.exists() and plan_file.read_text() != spec:
-        raise ValueError("Output directory has a different plan")
-    plan_file.write_text(spec)
+    (out / f"plan-{time.strftime('%m%d-%H%M%S')}.json").write_text(
+        json.dumps(plan, indent=2)
+    )
     errors = []
     log_lock = Lock()
 
     def note(*values):
         with log_lock:
-            print(*values, flush=True)
+            print(time.strftime("%H:%M:%S"), *values, flush=True)
 
     def worker(queue):
         while True:
@@ -226,31 +209,25 @@ def main():
                 return
             try:
                 note("START", *c)
-                launch(c, out, args.window)
+                launch(c, out, args.max_reclaim_gib << 30)
                 note("DONE", *c)
             except Exception as exc:
                 errors.append((c, str(exc)))
                 note("FAILED", c, str(exc))
 
-    if args.deployment == "hour":
-        selected = []
-    elif args.deployment == "8p":
-        split = []
-    with ThreadPoolExecutor(args.jobs + args.split_jobs) as pool:
+    jobs = {"8p": args.jobs, "tp8": args.tp8_jobs}
+    with ThreadPoolExecutor(sum(jobs.values())) as pool:
         futures = []
-        for cells, jobs in ((selected, args.jobs), (split, args.split_jobs)):
+        for d, selected in cells.items():
             q = Queue()
-            for c in cells:
+            for c in selected:
                 q.put(c)
-            for _ in range(jobs):
+            for _ in range(jobs[d]):
                 futures.append(pool.submit(worker, q))
         for f in futures:
             f.result()
     if errors:
         raise SystemExit(f"{len(errors)} cells failed: {errors}")
-    from score import write_scores
-
-    write_scores(out, args.deployment)
 
 
 if __name__ == "__main__":

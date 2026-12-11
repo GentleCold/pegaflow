@@ -322,7 +322,7 @@
          instance.register_new_gpu(GpuRegistration {
              device_id,
              tp_rank,
-@@ -673,6 +713,20 @@
+@@ -673,6 +713,24 @@
      /// Release a query lease. Returns false when the lease is unknown or expired.
      pub fn release_query_lease(&self, lease: &QueryLeaseId) -> bool {
          self.query_leases.release(lease)
@@ -338,12 +338,16 @@
 +        !self.query_leases.replay_has_leases() && !self.storage.replay_has_work()
 +    }
 +
++    pub fn replay_fetching(&self) -> bool {
++        self.storage.replay_fetching()
++    }
++
 +    pub fn replay_snapshot(&self) -> Vec<u8> {
 +        self.storage.replay_snapshot()
      }
  
      /// Evict all resident in-memory cache blocks while preserving backing-store data.
-@@ -1048,6 +1102,17 @@
+@@ -1048,6 +1106,17 @@
          false
      }
  
@@ -614,7 +618,7 @@
      fn compute_unit_size(pool_size: u64, hint: Option<NonZeroU64>) -> u64 {
 --- a/pegaflow-core/src/storage/mod.rs
 +++ b/pegaflow-core/src/storage/mod.rs
-@@ -127,6 +127,24 @@
+@@ -127,6 +127,28 @@
  }
  
  impl StorageEngine {
@@ -622,6 +626,10 @@
 +        self.prefetch.replay_has_queries()
 +            || self.transfer_lock.active_session_count() != 0
 +            || self.metaserver_client.as_ref().is_some_and(|client| client.is_backup_target())
++    }
++
++    pub(crate) fn replay_fetching(&self) -> bool {
++        self.prefetch.replay_has_queries()
 +    }
 +
 +    pub(crate) fn replay_snapshot(&self) -> Vec<u8> {
@@ -981,7 +989,7 @@
 +            );
 +        }
  
-@@ -656,2 +675,56 @@
+@@ -656,2 +675,57 @@
          );
 +        if cli.noop_copies && std::env::var_os("PEGAFLOW_REPLAY_CONTROL").is_some() {
 +            use std::os::fd::AsFd;
@@ -999,6 +1007,7 @@
 +                    let reply = match op {
 +                        b'G' => engine.replay_gc_inflight().await as u64,
 +                        b'D' => u64::from(engine.replay_drained().await),
++                        b'W' => u64::from(engine.replay_fetching()),
 +                        b'S' | b'L' | b'P' | b'Q' => {
 +                            let Ok(len) = control.read_u32_le().await else { break };
 +                            if len > 64 << 20 { break; }
@@ -1038,20 +1047,20 @@
 +        }
 +
  
-@@ -671,2 +744,6 @@
+@@ -671,2 +745,6 @@
                          _ = interval.tick() => {
 +                            if std::env::var_os("PEGAFLOW_TRACE_CLOCK").is_some() {
 +                                engine.gc_expired_transfer_locks();
 +                                continue;
 +                            }
                              let (cleaned, failed) = engine
-@@ -725,2 +802,5 @@
+@@ -725,2 +803,5 @@
  
 +        let replay = cli.noop_copies.then(|| {
 +            crate::proto::engine::replay_ranks_server::ReplayRanksServer::new(service.clone())
 +        });
          let grpc_service = EngineServer::new(service)
-@@ -732,2 +812,3 @@
+@@ -732,2 +813,3 @@
              .http2_keepalive_timeout(Some(GRPC_SERVER_HTTP2_KEEPALIVE_TIMEOUT))
 +            .add_optional_service(replay)
              .add_service(grpc_service)
@@ -1219,6 +1228,20 @@
                      &ops[next_idx..next_idx + chain_len],
                      next_wr_id,
                      op,
+@@ -347,11 +349,11 @@
+                         transferred = transferred.saturating_add(bytes);
+                     }
+                     if !did_work {
+-                        std::hint::spin_loop();
++                        std::thread::sleep(std::time::Duration::from_micros(50));
+                     }
+                 }
+                 Err(PollCompletionQueueError::CompletionQueueEmpty) => {
+-                    std::hint::spin_loop();
++                    std::thread::sleep(std::time::Duration::from_micros(50));
+                 }
+                 Err(error) => {
+                     return Err(TransferError::Backend(format!(
 --- a/pegaflow-transfer/src/rc_backend/mod.rs
 +++ b/pegaflow-transfer/src/rc_backend/mod.rs
 @@ -448,12 +448,13 @@

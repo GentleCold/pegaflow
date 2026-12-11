@@ -1,4 +1,4 @@
-"""Build K3.1 Pro simulation inputs and seekable chat bodies from the same capture."""
+"""Build the recorded Kimi view: page keys for both layouts and seekable chat bodies."""
 
 import argparse
 import base64
@@ -8,13 +8,15 @@ import json
 import multiprocessing
 import os
 import tempfile
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+from bodies import IMAGE_SHA
 from k31_inputs import PROFILE, chat_options, page_hashes, tokenize
-from mixed_views import IMAGE_SHA, publish
+from replay_view import jsonl
 
 
 def normalize(body, data_uri):
@@ -43,15 +45,6 @@ def pack_body(body, sink, name, images):
     }
 
 
-def read_body(root, entry):
-    with (root / "packs" / entry["pack"]).open("rb") as src:
-        src.seek(entry["offset"])
-        data = gzip.decompress(src.read(entry["size"]))
-    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-        raise ValueError("Chat body and frozen index disagree")
-    return json.loads(data)
-
-
 def encode_shard(source):
     rows = []
     pack_name = source.stem + ".gz"
@@ -78,6 +71,79 @@ def encode_shard(source):
                 )
             )
     return rows
+
+
+def publish(out, rows):
+    """Write the recorded view: one serial session per `session_gen_id`."""
+    rows.sort(key=lambda r: r[2])
+    if len(rows) != len({r[0] for r in rows}):
+        raise ValueError("Duplicate source request")
+    root = out / "full"
+    (root / "k3").mkdir(parents=True)
+    (root / "packs").symlink_to("../packs")
+    origin = rows[0][2]
+    groups = defaultdict(list)
+    seen = set()
+    hits = total = images = max_images = 0
+    with (
+        (root / "drive.jsonl").open("w") as drive,
+        (root / "payload-index.jsonl").open("w") as payload,
+    ):
+        for i, (_, session, ms, duration, _, length, pro, k3, entry) in enumerate(rows):
+            if len(pro) != length // 1408 or len(k3) != length // 768 or duration < 0:
+                raise ValueError("Invalid encoded row")
+            si = groups.setdefault(session, (len(groups), []))[0]
+            t0 = (ms - origin) / 1000
+            jsonl(
+                drive,
+                {
+                    "si": si,
+                    "sid": 0,
+                    "j": len(groups[session][1]),
+                    "t0": t0,
+                    "t1": t0 + duration / 1000,
+                    "prompt": length,
+                    "global_id": i,
+                },
+            )
+            jsonl(payload, entry)
+            groups[session][1].append(i)
+            total += length
+            images += entry["images"] > 0
+            max_images = max(max_images, entry["images"])
+            cap = (length - 1) // 1408
+            while cap and pro[cap - 1] not in seen:
+                cap -= 1
+            hits += cap * 1408
+            seen.update(pro)
+    for path, page, col in ((root, 1408, 6), (root / "k3", 768, 7)):
+        with (path / "work.jsonl").open("w") as dst:
+            for si, ids in groups.values():
+                jsonl(
+                    dst,
+                    {
+                        "si": si,
+                        "compact": True,
+                        "global_page_hashes": True,
+                        "page_tokens": page,
+                        "reqs": [[0, 0, j, rows[i][col]] for j, i in enumerate(ids)],
+                    },
+                )
+    info = {
+        "requests": len(rows),
+        "sessions": len(groups),
+        "prompt_tokens": total,
+        "reusable_tokens": hits,
+        "image_requests": images,
+        "max_images": max_images,
+        "image_sha256": IMAGE_SHA,
+        "drive_sha256": hashlib.sha256((root / "drive.jsonl").read_bytes()).hexdigest(),
+        "payload_index_sha256": hashlib.sha256(
+            (root / "payload-index.jsonl").read_bytes()
+        ).hexdigest(),
+    }
+    (root / "input-profile.json").write_text(json.dumps(info, indent=2) + "\n")
+    print(json.dumps(info), flush=True)
 
 
 def main():

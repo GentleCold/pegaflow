@@ -1,6 +1,6 @@
 """Instrument the standard V2 scheduler on multi-span layouts."""
 
-import os
+from collections import Counter
 
 from pegaflow.connector_v2 import scheduler, semantics
 
@@ -15,9 +15,9 @@ class ProScheduler(scheduler.Scheduler):
         self.instance = instance
         self.keep_step = getattr(self, "_keep_step_tokens", 0)
         self.comparisons = self.mismatches = 0
+        self.member_outcomes = Counter()
         self.origins = {}
         self.snapshots = {}
-        self.demand = os.environ.get("REPLAY_PRO_DEMAND") == "1"
         self.reported_members = set()
         self.metadata_probes = self.stale_endpoints = self.max_checkpoint_query = 0
         self.error = None
@@ -69,6 +69,7 @@ class ProScheduler(scheduler.Scheduler):
             if outcome and rid not in self.reported_members:
                 self.reported_members.add(rid)
                 self.comparisons += 1
+                self.member_outcomes[outcome] += 1
                 self.mismatches += outcome in ("different_positive", "one_miss")
             _, ram = self.snapshots.pop(rid)
             if hit:

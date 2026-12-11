@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Replay requests through the connector V2 scheduler and PegaFlow server.
 
-The KV payloads are synthetic. Route selection uses recorded proxy decisions
-for real-run comparisons and the 3P1D prefix-aware rule for traces without decisions.
+The KV payloads are synthetic. Requests follow the shared admission order of a
+replay_view.py list, every replica advances one scheduler step per tick, and
+the 3P1D prefix-aware router picks a replica from live in-flight counts.
 Use the base policy for no refresh hints and stride for fixed-interval hints.
 """
 
@@ -11,8 +12,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fcntl
-import hashlib
-import heapq
 import json
 import mmap
 import os
@@ -21,18 +20,25 @@ import struct
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
+from admission import Admission
 from pegaflow.connector_v2 import layout as layout_mod
 from pegaflow.connector_v2 import semantics as sem
-from replay_clock import CLOCK, CLOCK_RATE, ReplayClock
-from routing import PrefixRouter, projected_routes
+from replay_clock import (
+    CLOCK,
+    COPY_BYTES_PER_SECOND,
+    COPY_SPEEDUP,
+    TICK_SECONDS,
+    ReplayClock,
+)
+from routing import PrefixRouter
+from serial_bound import serial_bounds
 from transport_audit import check_transport
-from turns import Turns
 
 BT = 640
 HB = BT // 64
@@ -428,11 +434,11 @@ class Fleet:
                             [
                                 "--max-reclaim-bytes",
                                 str(
-                                    (4 << 30)
+                                    int(os.environ["REPLAY_MAX_RECLAIM_BYTES"])
                                     // int(os.environ["PEGAFLOW_REPLAY_BYTE_DIVISOR"])
                                 ),
                             ]
-                            if os.environ["REPLAY_PRO_DEMAND"] == "1"
+                            if os.environ.get("REPLAY_MAX_RECLAIM_BYTES")
                             else []
                         ),
                         "--noop-copies",
@@ -476,8 +482,22 @@ class Fleet:
     def collect_inflight(self):
         return sum(self.control_requests(b"G"))
 
-    def drained(self):
-        return all(self.control_requests(b"D"))
+    def flush(self):
+        """Store finished saves and their MetaServer registrations on every server."""
+        self.control_requests(b"D")
+
+    def settle(self):
+        """Wait for the fetches that this tick's queries started.
+
+        A fetch from a peer takes a small part of a scheduler step, so the
+        query that started it is answered on the next tick whatever the load
+        of the replay host.
+        """
+        deadline = time.monotonic() + 300
+        while any(self.control_requests(b"W")):
+            if time.monotonic() > deadline:
+                raise RuntimeError("a query fetch did not finish in 300 s")
+            time.sleep(0.0002)
 
     def wait_ready(self):
         # Initializing all ranks and pinning large pools takes place before
@@ -647,11 +667,7 @@ def run(resources):
     ap = argparse.ArgumentParser()
     ap.add_argument("work")
     ap.add_argument("log")
-    ap.add_argument(
-        "--write-reference",
-        type=Path,
-        help="also write the four-capacity pooled MIN bound",
-    )
+    ap.add_argument("--concurrency", type=int, required=True, help="requests in flight")
     ap.add_argument(
         "--layout", required=True, help="model geometry from kimi_layout.py"
     )
@@ -701,21 +717,8 @@ def run(resources):
     ap.add_argument("--meta-port", type=int, default=50560)
     ap.add_argument("--dump", default="", help="per-request lb/rb dump for diffing")
     ap.add_argument(
-        "--producer-clock",
-        help="proxy and decode timing summary for a recorded NIXL run",
-    )
-    ap.add_argument(
-        "--recorded-routes", help="JSON with real proxy node and P-side timings"
-    )
-    ap.add_argument(
         "--server-logs", required=True, help="directory for this run’s server logs"
     )
-    ap.add_argument(
-        "--fin",
-        default="",
-        help="json rid -> P-side prefill-done time (drive clock); default t1",
-    )
-    ap.add_argument("--warm", type=float, default=0.1)
     ap.add_argument("--servers-per-replica", type=int, choices=(1, 2), default=1)
     ap.add_argument("--policy", choices=["base", "stride"], default="base")
     ap.add_argument(
@@ -725,10 +728,6 @@ def run(resources):
         help="stride policy: connector eviction_alpha",
     )
     a = ap.parse_args()
-    if a.write_reference and a.warm:
-        ap.error(
-            "the trace upper bound requires the full measurement window (--warm 0)"
-        )
 
     profile = json.loads(Path(a.layout).read_text())
     pro = bool(profile.get("group_block_tokens"))
@@ -770,16 +769,11 @@ def run(resources):
     if pro:
         OBJECT_BITS = 3
         NS = [bytes([0x40 + i]) * 32 for i in range(len(kinds))]
-        if a.write_reference:
-            ap.error(
-                "the historical equal-page oracle cannot score a multi-span layout"
-            )
     if a.scale != 1 / 512:
         ap.error("replay allocator requires a byte scale of 1/512")
     os.environ["PEGAFLOW_REPLAY_BYTE_DIVISOR"] = "512"
     layout = make_layout(a.tp, profile)
     full = layout.namespaces[0]
-    object_bytes = full.page_bytes * len(full.layers) * full.num_groups
     if a.chunk < BT or a.gpu < 2:
         ap.error("chunk must fit a page and the GPU pool must have usable blocks")
     pool_bytes = int(a.pool_gib * 2**30 * a.scale)
@@ -807,11 +801,9 @@ def run(resources):
         share_cache=a.p > 1,
     )
     resources.callback(fleet.close)
-    ingress = json.loads(Path(__file__).with_name("ingress.json").read_text())
-    copy_rate = ingress["calibration_page_bytes"] / ingress["seconds_per_external_page"]
     # The replay server accounts each physical byte as 512 bytes on its timed copy lane.
     os.environ["REPLAY_D2H_BYTES_PER_SECOND"] = str(
-        copy_rate * a.scale * 512 * CLOCK_RATE
+        COPY_BYTES_PER_SECOND * a.scale * 512 * COPY_SPEEDUP
     )
 
     def start_servers():
@@ -838,34 +830,8 @@ def run(resources):
 
     paths = PagePaths(a.work, BT, os.environ.get("REPLAY_INPUT_CACHE", logs / "inputs"))
     with open(a.log) as drive:
-        rows = list(map(json.loads, drive))
-    reqs = [r for r in rows if "si" in r]
-
-    def rid(row):
-        return f"{row['si']}/{row['sid']}/{row['j']}"
-
-    recorded = (
-        json.loads(Path(a.recorded_routes).read_text()) if a.recorded_routes else {}
-    )
-    clocks = json.loads(Path(a.producer_clock).read_text()) if a.producer_clock else {}
-    if recorded:
-        if set(recorded) != {rid(r) for r in reqs}:
-            ap.error("recorded routes must cover exactly the drive requests")
-        for row in reqs:
-            route = recorded[rid(row)]
-            # NIXL prefill processes all but the final input token. This length
-            # also bounds the block hashes and every save/lookup decision.
-            row["prompt"] -= 1
-            row["t0"] = route["start"] + clocks.get("p_ingress", 0)
-            row["prefill_done"] = max(
-                row["t0"], route["end"] - clocks.get("p_egress", 0)
-            )
-            row["release"] = max(
-                row["prefill_done"], route["decode_end"] - clocks.get("d_forward", 0)
-            )
-    reqs.sort(key=lambda r: r["t0"])
-    fin = json.loads(Path(a.fin).read_text()) if a.fin else {}
-    route_why = PrefixRouter(a.p, BT).why
+        reqs = list(map(json.loads, drive))
+    router = PrefixRouter(a.p, BT)
 
     def keys_of(n):
         row = reqs[n]
@@ -892,19 +858,6 @@ def run(resources):
     overlength = {n for n, row in enumerate(reqs) if row["prompt"] >= a.max_model_len}
     oversized -= overlength
     node_of = [0] * len(reqs)
-    ends = [row.get("prefill_done", fin.get(rid(row), row["t1"])) for row in reqs]
-    if recorded:
-        node_of = [recorded[rid(row)]["p"] for row in reqs]
-    elif a.p > 1:
-        node_of, route_why = projected_routes(reqs, a.log, a.fin, ends, paths, BT, a.p)
-
-    route_digest = hashlib.sha256()
-    for n, row in enumerate(reqs):
-        route_digest.update(
-            struct.pack(
-                "<5q", row["si"], row["sid"], row["j"], row["prompt"], node_of[n]
-            )
-        )
     from native_engine import Replica
     from pro_scheduler import ProScheduler
 
@@ -953,127 +906,67 @@ def run(resources):
         rpcs = [Rpc(node, a.policy == "stride") for node in nodes]
         conn = ProScheduler(nodes, rpcs, a.instance, share_cache=fleet.share_cache)
         server = ShardGroup(nodes) if len(nodes) > 1 else nodes[0]
-        replicas.append(
-            Replica(i, a, profile, native_config, conn, server, nodes, ingress)
-        )
-
-    def take_snapshot(label, timestamp):
-        from urllib.request import urlopen
-
-        def read_node(i):
-            with urlopen(
-                f"http://127.0.0.1:{a.base_port + 1000 + i}/replay/resident", timeout=30
-            ) as resp:
-                blob = resp.read()
-            _, count = struct.unpack_from("<QQ", blob)
-            if len(blob) != 16 + 9 * count:
-                raise ValueError("incomplete resident snapshot")
-            (logs / f"resident-{label}-p{i}.bin").write_bytes(blob)
-
-        with ThreadPoolExecutor(max_workers=len(fleet.procs)) as pool:
-            list(pool.map(read_node, range(len(fleet.procs))))
-        (logs / f"resident-{label}.clock").write_text(str(timestamp))
+        replicas.append(Replica(i, a, profile, native_config, conn, server, nodes))
 
     rejected_inputs = dict.fromkeys(oversized, "exceeds_gpu_capacity")
     rejected_inputs.update(dict.fromkeys(overlength, "exceeds_model_length"))
-    turns = Turns(reqs, a.log)
-    incoming = []
-    responses = []
-
-    def dispatch(at, n):
-        heapq.heappush(
-            incoming,
-            (
-                at
-                + max(
-                    0,
-                    ingress["ingress_intercept_seconds"]
-                    + reqs[n]["prompt"] * ingress["seconds_per_input_token"],
-                ),
-                n,
-            ),
-        )
-
-    for at, n in turns.initial:
-        dispatch(at, n)
+    queue = Admission(reqs, a.concurrency)
     ready = last_progress = time.monotonic()
-    clock = ReplayClock()
 
     def set_time(value):
         atomic_store(clock_address, round(value * 1e6), 3)
 
-    cuts = deque((360, 600, 840) if a.p > 1 else ())
-    now = 0.0
+    clock = ReplayClock(set_time, fleet.collect_inflight)
+    tick = admitted = 0
+
+    def respond(n):
+        replicas[node_of[n]].dump[n]["response_end"] = tick
+        router.release(node_of[n])
+        queue.complete(n)
+
     while True:
-        next_at = min(
-            [q[0][0] for q in (incoming, responses) if q]
-            + [r.jobs[0].end for r in replicas if r.jobs]
-            + [r.saves[0][0] for r in replicas if r.saves]
-            + [r.posts[0][0] for r in replicas if r.posts],
-            default=float("inf"),
-        )
-        if next_at == float("inf"):
+        # A request refused at admission returns at once and frees its slot.
+        while batch := queue.take():
+            for n in batch:
+                status = rejected_inputs.get(n)
+                node_of[n] = router.pick(keys_of(n), reqs[n]["prompt"])
+                replicas[node_of[n]].admit(n, tick, reqs[n], keys_of(n), status)
+                replicas[node_of[n]].dump[n]["order"] = admitted
+                admitted += 1
+                if status:
+                    respond(n)
+        clock.publish(tick)
+        fleet.flush()
+        for replica in replicas:
+            replica.schedule(tick)
+        fleet.settle()
+        if not any(replica.jobs for replica in replicas):
+            if queue.pending:
+                raise RuntimeError(f"{queue.pending} requests cannot be scheduled")
             break
-        now = min(next_at, cuts[0]) if cuts else next_at
-        clock.wait(now, replicas, fleet.drained)
-        clock.publish(now, set_time, fleet.collect_inflight)
-        if cuts and now == cuts[0]:
-            take_snapshot(str(cuts.popleft()), now)
+        tick += 1
+        for replica in replicas:
+            # Every request returns after its first output token.
+            for n in replica.complete(tick):
+                respond(n)
         if time.monotonic() - last_progress >= 30:
             fleet.check_services()
             print(
-                f"replay clock {now:.1f}, responses {len(turns.finished)}/{len(reqs)}",
+                f"tick {tick}, responses {len(reqs) - queue.pending}/{len(reqs)}, "
+                f"in flight {sum(router.load)}",
                 file=sys.stderr,
                 flush=True,
             )
             last_progress = time.monotonic()
-        active = set()
-        for replica in replicas:
-            if replica.saves and replica.saves[0][0] <= now:
-                replica.finish_saves(now)
-                if not replica.jobs:
-                    active.add(replica.index)
-            replica.post_forward(now)
-            if not replica.jobs or replica.jobs[0].end > now:
-                continue
-            active.add(replica.index)
-            for n in replica.complete(now):
-                # Optional trace decode tail follows the modeled prefill completion.
-                end = (
-                    max(now, reqs[n].get("release", now))
-                    + (ingress["response_seconds"] if split else 0)
-                    + max(0.0, reqs[n]["t1"] - ends[n])
-                )
-                heapq.heappush(responses, (end, n))
-        while responses and responses[0][0] <= now:
-            at, n = heapq.heappop(responses)
-            replicas[node_of[n]].dump[n]["response_end"] = at
-            for child_at, child in turns.complete(n, at):
-                dispatch(child_at, child)
-        while incoming and incoming[0][0] <= now:
-            at, n = heapq.heappop(incoming)
-            status = rejected_inputs.get(n)
-            replicas[node_of[n]].admit(n, at, reqs[n], keys_of(n), status)
-            if status:
-                heapq.heappush(responses, (at, n))
-            elif not replicas[node_of[n]].jobs:
-                active.add(node_of[n])
-        for i in sorted(active):
-            replicas[i].schedule(now)
-    turns.verify()
     stats, saved_total, rejected, connstats = [], [], [], []
     for r in replicas:
         r.finish()
         conn, srv = r.conn, r.server
         st = r.stats
         st.update(
-            virtual_end=max(
-                (row["response_end"] for row in r.dump.values()), default=0.0
-            ),
             probe_batches=conn.series,
             probes_executed=conn.executed,
             released_misses=conn.released_misses,
-            demand=conn.demand,
             endpoint_comparisons=conn.comparisons,
             endpoint_mismatches=conn.mismatches,
             keep_step=conn.keep_step,
@@ -1094,11 +987,23 @@ def run(resources):
         saved_total.append(len(srv.saved))
         rejected.append(srv.rejected)
         connstats.append(conn.take_stats())
-    warm_n = int(len(reqs) * a.warm)
-    scored = [row for r in replicas for n, row in r.dump.items() if n >= warm_n]
+    scored = [row for r in replicas for row in r.dump.values()]
     tot = sum(row["prompt"] for row in scored)
     loc = sum(row["lb"] * BT for row in scored)
     ext = sum((row["rb"] - row["lb"]) * BT for row in scored)
+    ram = sum(row["ram_pages"] * BT for row in scored if row["rb"] > row["lb"])
+    sizes = [ns.page_bytes * len(ns.layers) * ns.num_groups for ns in layout.namespaces]
+    window = layout.groups[-1] if layout.groups[-1].kind == sem.WINDOW else None
+    ceiling, reachable = serial_bounds(
+        [
+            (row["node"], row["prompt"], keys_of(row["n"]))
+            for row in sorted(scored, key=lambda row: row["order"])
+        ],
+        (sizes[0], sum(sizes[1:4]), sizes[4] if window else 0),
+        BT,
+        window.window_tokens if window else 0,
+        int(a.pool_gib * 2**30) * a.servers_per_replica,
+    )
     refreshes = sum(st["refresh_rpcs"] for st in stats)
     refresh_sample = next(
         (
@@ -1111,10 +1016,6 @@ def run(resources):
     )
     drained = time.monotonic()
     fleet.check_services()
-    if a.p > 1:
-        for cut in cuts:
-            take_snapshot(str(cut), cut)
-        take_snapshot("final", None)
     gauges = [metrics(a.base_port + i + 1000) for i in range(len(fleet.procs))]
     fetch_pressure = check_transport(
         gauges,
@@ -1139,44 +1040,42 @@ def run(resources):
     if remote_fetches and not asked:
         raise RuntimeError("remote fetches bypassed the replay owner index")
     index_stats = dict(queries=asked, empty_queries=empty, pruned_hashes=pruned)
-    if a.write_reference:
-        from offline_reference import references
-
-        reference = references(
-            reqs,
-            keys_of,
-            BT,
-            object_bytes,
-            a.p,
-            a.gpu,
-            (250, 500, 1000, 1840),
-            gpu_prefix_read=not a.disable_gpu_prefix_read,
-        )
-        a.write_reference.write_text(
-            json.dumps(
-                dict(
-                    reference=reference,
-                    route_sha256=route_digest.hexdigest(),
-                    gpu_blocks=a.gpu,
-                    gpu_prefix_read=not a.disable_gpu_prefix_read,
-                    requests=len(reqs),
-                    prompt_tok=tot,
-                )
-            )
-            + "\n"
-        )
+    waits = sorted(
+        (row["prefill_end"] - row["arrival"]) * TICK_SECONDS
+        for row in scored
+        if "prefill_end" in row
+    )
+    members = Counter()
+    for r in replicas:
+        members.update(r.conn.member_outcomes)
+    busy = [r.busy_ticks for r in replicas]
     print(
         json.dumps(
             dict(
                 alpha=a.alpha,
-                route="recorded" if recorded else "3p1d-prefix-pages",
+                route="3p1d-prefix-pages-live",
                 split=split,
-                route_why=route_why,
-                route_sha256=route_digest.hexdigest(),
+                route_why=router.why,
+                concurrency=a.concurrency,
+                max_reclaim_bytes=int(os.environ.get("REPLAY_MAX_RECLAIM_BYTES") or 0),
+                ticks=tick,
+                tick_seconds=TICK_SECONDS,
+                span_seconds=round(tick * TICK_SECONDS, 1),
+                gpu_busy_pct=round(100 * sum(busy) / (len(busy) * tick), 2),
+                gpu_busy_pct_per_node=[round(100 * b / tick, 1) for b in busy],
+                ttft_p50=round(waits[len(waits) // 2], 3),
+                ttft_p95=round(waits[len(waits) * 95 // 100], 3),
+                ttft_p99=round(waits[len(waits) * 99 // 100], 3),
+                input_tokens_per_s=round(tot / (tick * TICK_SECONDS), 1),
+                member_outcomes=dict(members),
                 gpu=a.gpu,
                 gpu_prefix_read=not a.disable_gpu_prefix_read,
                 local_tokens=loc,
                 external_tokens=ext,
+                ram_tokens=ram,
+                rdma_tokens=ext - ram,
+                ceiling_tokens=ceiling,
+                reachable_tokens=reachable,
                 policy=a.policy,
                 tp=a.tp,
                 dcp=profile.get("dcp"),
@@ -1194,7 +1093,8 @@ def run(resources):
                 p=a.p,
                 chunk=a.chunk,
                 max_num_seqs=a.max_num_seqs,
-                requests=len(reqs),
+                requests=len(scored),
+                view_requests=len(reqs),
                 exceeds_gpu_capacity=len(oversized),
                 exceeds_model_length=len(overlength),
                 prompt_tok=tot,
@@ -1203,10 +1103,7 @@ def run(resources):
                 total_pct=round(100 * (loc + ext) / tot, 2),
                 model=profile.get("model", "Qwen3.5-4B"),
                 page_tokens=BT,
-                object_bytes=[
-                    ns.page_bytes * len(ns.layers) * ns.num_groups
-                    for ns in layout.namespaces
-                ],
+                object_bytes=sizes,
                 scheduler="vllm.AsyncScheduler",
                 max_model_len=a.max_model_len,
                 servers_per_replica=a.servers_per_replica,
@@ -1214,7 +1111,6 @@ def run(resources):
                 startup_seconds=ready - started,
                 replay_seconds=drained - ready,
                 clock=CLOCK,
-                skipped_idle_seconds=clock.skipped_seconds,
                 per_node=stats,
                 saved_total=saved_total,
                 rejected=rejected,

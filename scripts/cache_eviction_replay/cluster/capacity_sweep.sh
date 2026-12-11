@@ -20,7 +20,6 @@ python=${K31_PYTHON:-/root/kexi/evict-sim/align-2026-12-07/policy-study/k31-pro/
 [[ -x $python ]] || { echo "Missing vLLM 0.35.0 interpreter: $python" >&2; exit 2; }
 python=$(realpath -s "$python")
 runtime=/root/kexi/evict-sim/pr480-tp8-numa-recheck
-adaptive=/root/kexi/pegaflow-adaptive
 export PYTHONHOME=/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu
 export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
 export PATH="$(dirname "$python"):$PATH"
@@ -45,9 +44,9 @@ read -r gpu_blocks chunk max_seqs <<< "$settings"
 binaries=$(realpath "${REPLAY_BIN_DIR:-$runtime/copy-phase/bin}")
 common=("$inputs/work.jsonl" "$drive/drive.jsonl"
         --layout "$layout" --p "${REPLAY_REPLICAS:-8}" --servers-per-replica "${REPLAY_SERVERS_PER_REPLICA:-1}"
-        --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs" --warm 0
+        --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs"
+        --concurrency "${REPLAY_CONCURRENCY:?missing request concurrency}"
         --max-model-len "${REPLAY_MAX_MODEL_LEN:-1048576}")
-if [[ ${REPLAY_RECORDED_TAIL:-1} == 1 ]]; then common+=(--fin "$drive/fin.json"); fi
 case ${REPLAY_GPU_PREFIX_READ:-1} in
     0) common+=(--disable-gpu-prefix-read) ;;
     1) ;;
@@ -57,7 +56,6 @@ run() {
     local policy=$1 cap=$2 idx=$3 overlay=$runtime/overlay
     local d="$root/${policy}-$cap"
     local binary=$binaries/hybrid-prefix-eviction/pegaflow-server
-    if [[ $policy == adaptive ]]; then overlay=$adaptive/python; binary=$binaries/adaptive/pegaflow-server; fi
     local flags=()
     local logical_bytes pool_gib
     if [[ $cap == *GB ]]; then
@@ -68,13 +66,7 @@ run() {
         logical_bytes=$((cap * 1073741824))
         pool_gib=$cap
     fi
-    case "$policy" in
-        stride|adaptive) flags=(--policy stride) ;;
-        no-pressure) d="$root/no-pressure" ;;
-    esac
-    if [[ $policy == base && $cap == 250 ]]; then
-        flags+=(--write-reference "$d/reference.json")
-    fi
+    if [[ $policy == stride ]]; then flags=(--policy stride); fi
     flags+=(--pool-shards "$(((logical_bytes + (4096 << 30) - 1) / (4096 << 30)))" --pool-devices 0 1 2 3 4 5 6 7)
     if [[ ${REPLAY_BLOCKWISE_ALLOC:-0} == 1 ]]; then flags+=(--blockwise-alloc); fi
     if [[ ! -r ${binary%/*}/engine.desc || ! -x $binary || ! -x ${binary%/*}/pegaflow-metaserver ]]; then
@@ -88,9 +80,6 @@ run() {
         --exe "$binary" --server-logs "$d" \
         --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \
         --pool-gib "$pool_gib" --dump "$d/requests.jsonl" > "$d/result.json" 2>"$d/driver.log" || rc=$?
-    if [[ $rc == 0 && $policy == base && $cap == 250 ]]; then
-        cp "$d/reference.json" "$root/reference.tmp" && mv "$root/reference.tmp" "$root/reference.json" || rc=$?
-    fi
     echo "$rc" > "$d/exit"
     return "$rc"
 }

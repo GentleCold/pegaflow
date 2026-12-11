@@ -12,7 +12,7 @@ from array import array
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from mixed_views import jsonl
+from replay_view import jsonl
 
 
 def init_loader(tokenizer_path):
@@ -219,12 +219,10 @@ def main():
                             },
                         )
         rows.sort(key=lambda r: r["t0"])
-        fin = {}
         with (full / "drive.jsonl").open("w") as drive:
             for r in rows:
-                fin[f"{r['si']}/{r['sid']}/{r['j']}"] = r["t0"] + r.pop("ttft")
+                del r["ttft"]
                 jsonl(drive, r)
-        (full / "fin.json").write_text(json.dumps(fin))
         profile = {
             "requests": len(rows),
             "trees": len(labels),

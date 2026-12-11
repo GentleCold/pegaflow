@@ -1,9 +1,15 @@
-"""Render the four plots from audited whole-trace counts."""
+"""Render hit-rate plots from matrix cells and, optionally, HTTP runs of the same view.
+
+    python cluster/figures.py DEST MATRIX_OUTPUT... [--real RUNS]
+
+RUNS holds one directory per HTTP run named ARM-GB with the result.json
+written by http_score.py.
+"""
 
 import argparse
 import json
+from collections import defaultdict
 from pathlib import Path
-from matrix import CAPS
 
 import matplotlib
 
@@ -16,366 +22,328 @@ from matplotlib.patches import Patch
 INK = "#163348"
 MUTED = "#435969"
 ORACLE = "#975028"
-TIERS = {
-    "gpu": ("#355975", "GPU"),
-    "ram": ("#23837D", "本机 RAM"),
-    "rdma": ("#91C4C1", "对端 RDMA"),
-    "miss": ("#e9eef1", "未命中"),
-    "unserved": ("#d5a5a0", "超出单请求 GPU 容量"),
-}
-SPACE = {
-    "useful": ("#2a8b70", "可恢复且后续前缀包含"),
-    "kda": ("#eeb655", "不可恢复 KDA"),
-    "mla": ("#df8855", "不可恢复 MLA"),
-    "swa": ("#b4ce82", "不可恢复 SWA"),
-    "unused": ("#a796bb", "后续前缀未包含"),
-    "extra": ("#7c9db8", "跨副本重复"),
-}
-ARMS = "ABC"
-LABEL = "A  PR #480     B  A + 每批最多 4 GiB、按需拉回 KDA / SWA     C  B + 单池留浅、保 tip、软降级（α = 0.15）"
-MNAME = {"pro": "Kimi-K3.1-Pro + DSpark", "k3": "Kimi-K3"}
+TIERS = (
+    ("local_tokens", "#355975", "GPU"),
+    ("ram_tokens", "#23837D", "本机 RAM"),
+    ("rdma_tokens", "#91C4C1", "对端 RDMA"),
+)
+MISS = "#e9eef1"
+ARMS = ("A", "T", "TB", "B", "C")
+LABEL = (
+    "A  PR #480     T  A + 拉取后续接本机尾巴     TB  T + 按字节回收（每轮 4 GiB）     "
+    "B  PR #481：TB + 只拉一个恢复点的 KDA / SWA     C  PR #482：B + 单池 stride 淘汰（α = 0.15）"
+)
+MNAME = {"pro": "Kimi-K3.1-Pro", "k3": "Kimi-K3"}
 TNAME = {"kimi": "Kimi 含图", "agentx": "AgentX"}
+DNAME = {
+    "8p": "8 个 TP8 副本，每副本 1 个缓存服务，开启 GPU 前缀复用与前缀感知路由",
+    "tp8": "1 个跨机 TP8 副本，每 Pod 1 个缓存服务，关闭 GPU 前缀读取",
+}
+UNIT = {"8p": "GB / 副本", "tp8": "GB / Pod"}
 
 
-def pct(n, d):
-    return 100 * n / d if d else 0
+def load(roots):
+    """Read the cells of every root. A cell found in several roots is averaged."""
+    runs = defaultdict(list)
+    for root in roots:
+        for path in root.glob("*/*/*/*/*/result.json"):
+            try:
+                cell = json.loads(path.read_text())
+            except ValueError:
+                continue  # A running cell has an empty result.
+            deployment, model, trace, arm, name = path.relative_to(root).parts[:5]
+            cap = int(name.split("-")[1].removesuffix("GB"))
+            runs[deployment, model, trace, arm, cap].append(cell)
+    cells = {}
+    for key, group in runs.items():
+        cell = dict(group[0], runs=len(group))
+        for field, value in group[0].items():
+            if type(value) in (int, float):
+                cell[field] = sum(run[field] for run in group) / len(group)
+        cells[key] = cell
+    return cells
 
 
 def axis(ax):
-    for s in ["left", "right", "top"]:
+    for s in ("left", "right", "top"):
         ax.spines[s].set_visible(False)
     ax.spines["bottom"].set_color("#bbcad0")
     ax.set_axisbelow(True)
     ax.yaxis.grid(True, color="#d9e3e7", lw=0.65)
     ax.tick_params(axis="both", length=0, labelcolor=MUTED, pad=4)
-    ax.set_xticks(range(3), list(ARMS), fontsize=11)
-    ax.set_yticks(
-        [0, 25, 50, 75, 100], [f"{t}%" for t in (0, 25, 50, 75, 100)], fontsize=9
+    ax.set_xticks(range(len(ARMS)), ARMS, fontsize=11)
+    ax.set_yticks(range(0, 101, 25), [f"{t}%" for t in range(0, 101, 25)], fontsize=9)
+    ax.set_ylim(0, 104)
+    ax.set_xlim(-0.61, len(ARMS) - 0.39)
+
+
+def heading(fig, title, desc, handles):
+    height = fig.get_figheight()
+    fig.text(
+        0.04, 1 - 0.35 / height, title, size=22, color=INK, weight="bold", va="top"
     )
-    ax.set_ylim(0, 106)
-    ax.set_xlim(-0.61, 2.61)
-
-
-def stack(ax, rows, colors, denominator, field_prefix=""):
-    for x, row in enumerate(rows):
-        bottom = 0
-        for k, (c, _) in colors.items():
-            value = pct(row[field_prefix + k], row[denominator])
-            ax.bar(x, value, 0.72, bottom=bottom, color=c, zorder=2)
-            bottom += value
-
-
-def key(r):
-    return (r["model"], r["trace"], r["arm"], r["capacity_gb"])
-
-
-def heading(fig, title, desc):
-    fig.text(0.041, 0.956, title, size=24, color=INK, weight="bold", va="top")
-    fig.text(0.042, 0.904, desc, size=13, color=MUTED, va="top")
-
-
-def legend(fig, colors, y, more=()):
-    h = [Patch(color=color, label=label) for color, label in colors.values()] + list(
-        more
-    )
+    fig.text(0.041, 1 - 0.95 / height, desc, size=12, color=MUTED, va="top")
     fig.legend(
-        handles=h,
+        handles=handles,
         loc="upper left",
-        bbox_to_anchor=(0.036, y),
+        bbox_to_anchor=(0.034, 1 - 1.25 / height),
         frameon=False,
-        ncols=len(h),
+        ncols=len(handles),
         fontsize=11,
     )
 
 
-def hits(index, model, dest):
-    fig, axes = plt.subplots(2, 6, figsize=(18.4, 10.1), sharey=True)
-    fig.subplots_adjust(
-        left=0.064, right=0.989, top=0.755, bottom=0.199, hspace=0.99, wspace=0.18
+def notes(ax, x, rows, first):
+    """Write one column of numbers under a bar, with row names on the first panel."""
+    for k, (name, text, style) in enumerate(rows):
+        y = -0.2 - 0.115 * k
+        ax.text(x, y, text, transform=ax.get_xaxis_transform(), ha="center", **style)
+        if first and x == 0:
+            ax.text(
+                -0.07, y, name, transform=ax.transAxes, ha="right", size=8, color=MUTED
+            )
+
+
+def hits(cells, deployment, model, dest):
+    traces = [t for t in TNAME if any(k[:3] == (deployment, model, t) for k in cells)]
+    caps = sorted({k[4] for k in cells if k[:2] == (deployment, model)})
+    if not traces:
+        return
+    fig, axes = plt.subplots(
+        len(traces),
+        len(caps),
+        figsize=(4.6 * len(caps) + 2.4, 5.1 * len(traces) + 5.9),
+        sharey=True,
+        squeeze=False,
     )
-    sample = index[model, "kimi", "A", CAPS[0]]
-    blocks = sample["gpu_blocks"]
-    scope = "Kimi 15 分钟 / AgentX 全量" if sample["window"] == "quick" else "全量"
-    runtime = sample["replay_vllm"]
+    height = fig.get_figheight()
+    fig.subplots_adjust(
+        left=0.1, right=0.985, top=1 - 2.35 / height, bottom=4.6 / height, hspace=1.2
+    )
+    sample = next(v for k, v in cells.items() if k[:2] == (deployment, model))
     heading(
         fig,
-        f"{MNAME[model]}　{scope}请求的前缀命中分布",
-        f"vLLM {runtime}  ·  8 个 TP8 副本  ·  DCP1  ·  {blocks:,} GPU blocks / 副本  ·  开启 GPU 前缀复用与前缀感知路由  ·  容量单位为十进制 GB / 副本",
+        f"{MNAME[model]}　固定清单回放的前缀命中",
+        f"{DNAME[deployment]}  ·  每副本 {sample['concurrency'] / sample['p']:.0f} 个并发  ·  "
+        f"发完整份清单  ·  容量为十进制 {UNIT[deployment]}",
+        [Patch(color=c, label=name) for _, c, name in TIERS]
+        + [
+            Patch(color=MISS, label="未命中"),
+            Line2D([], [], lw=1.8, c=ORACLE, label="串行构造可达"),
+            Line2D([], [], ls="--", lw=1.5, c=ORACLE, label="串行内容上限"),
+        ],
     )
-    tiers = {
-        k: v
-        for k, v in TIERS.items()
-        if k != "unserved"
-        or any(r["unserved"] for r in index.values() if r["model"] == model)
-    }
-    legend(
-        fig,
-        tiers,
-        0.862,
-        [Line2D([], [], ls="--", lw=1.5, c=ORACLE, label="串行内容上界")],
-    )
-    for i, trace in enumerate(("kimi", "agentx")):
-        first = index[model, trace, "A", CAPS[0]]
-        for j, cap in enumerate(CAPS):
+    for i, trace in enumerate(traces):
+        for j, cap in enumerate(caps):
             ax = axes[i, j]
             axis(ax)
-            cells = [index[model, trace, a, cap] for a in ARMS]
-            stack(ax, cells, tiers, "input_tokens")
-            ax.axhline(
-                pct(first["content_ceiling_tokens"], first["input_tokens"]),
-                color=ORACLE,
-                ls="--",
-                lw=1.2,
-                zorder=3,
-            )
             ax.set_title(f"{cap:g} GB", color=INK, pad=9, size=12)
             if j == 0:
+                row = [
+                    v for k, v in cells.items() if k[:3] == (deployment, model, trace)
+                ]
+                runs = min(v["runs"] for v in row)
                 ax.set_ylabel(
-                    f"{TNAME[trace]}\n{first['requests']:,} 条",
+                    f"{TNAME[trace]}\n清单 {row[0]['view_requests']:,.0f} 条"
+                    + (f"，{runs} 次均值" if runs > 1 else ""),
                     weight="bold",
                     color=INK,
                     size=12,
                 )
-            for x, r in enumerate(cells):
-                gpu = pct(r["gpu"], r["input_tokens"])
-                if gpu > 6:
-                    ax.text(
-                        x,
-                        gpu / 2,
-                        f"{gpu:.1f}",
-                        ha="center",
-                        va="center",
-                        size=9,
-                        color="white",
+            for x, arm in enumerate(ARMS):
+                cell = cells.get((deployment, model, trace, arm, cap))
+                if cell is None:
+                    continue
+                ax.bar(x, 100, 0.72, color=MISS, zorder=1)
+                share = {f: 100 * cell[f] / cell["prompt_tok"] for f, _, _ in TIERS}
+                bottom = 0
+                for field, color, _ in TIERS:
+                    ax.bar(x, share[field], 0.72, bottom=bottom, color=color, zorder=2)
+                    if field == "local_tokens" and share[field] > 6:
+                        ax.text(
+                            x,
+                            share[field] / 2,
+                            f"{share[field]:.1f}",
+                            ha="center",
+                            va="center",
+                            size=9,
+                            color="white",
+                        )
+                    bottom += share[field]
+                # The references follow each arm's own arrival order and routing.
+                ceiling = 100 * cell["ceiling_tokens"] / cell["prompt_tok"]
+                reachable = 100 * cell["reachable_tokens"] / cell["prompt_tok"]
+                for level, style in ((reachable, "-"), (ceiling, "--")):
+                    ax.plot(
+                        [x - 0.42, x + 0.42],
+                        [level] * 2,
+                        color=ORACLE,
+                        ls=style,
+                        lw=1.3,
+                        zorder=3,
                     )
-                ax.text(
+                notes(
+                    ax,
                     x,
-                    -0.21,
-                    f"{r['hit_pct']:.1f}",
-                    **dict(
-                        transform=ax.get_xaxis_transform(),
-                        ha="center",
-                        weight="bold",
-                        c=INK,
-                        size=10,
+                    (
+                        (
+                            "总命中",
+                            f"{cell['total_pct']:.1f}",
+                            dict(weight="bold", color=INK, size=10),
+                        ),
+                        (
+                            "RAM",
+                            f"{share['ram_tokens']:.1f}",
+                            dict(color=TIERS[1][1], size=9),
+                        ),
+                        (
+                            "RDMA",
+                            f"{share['rdma_tokens']:.1f}",
+                            dict(color="#426d72", size=9),
+                        ),
+                        (
+                            "可达 / 上限",
+                            f"{reachable:.1f} / {ceiling:.1f}",
+                            dict(color=ORACLE, size=8),
+                        ),
+                        (
+                            "GPU 忙 %",
+                            f"{cell['gpu_busy_pct']:.0f}",
+                            dict(color=MUTED, size=9),
+                        ),
+                        (
+                            "调度步数",
+                            f"{cell['ticks']:,.0f}",
+                            dict(color=MUTED, size=8),
+                        ),
+                        (
+                            "完成请求",
+                            f"{cell['requests']:,.0f}",
+                            dict(color=MUTED, size=8),
+                        ),
                     ),
+                    j == 0,
                 )
-                for yy, k, col in (
-                    (-0.33, "ram", TIERS["ram"][0]),
-                    (-0.44, "rdma", "#426d72"),
-                ):
-                    ax.text(
-                        x,
-                        yy,
-                        f"{pct(r[k], r['input_tokens']):.1f}",
-                        transform=ax.get_xaxis_transform(),
-                        ha="center",
-                        color=col,
-                        size=9,
-                    )
-            if j == 0:
-                for yy, word in ((-0.21, "总命中"), (-0.33, "RAM"), (-0.44, "RDMA")):
-                    ax.text(
-                        -0.05,
-                        yy,
-                        word,
-                        transform=ax.transAxes,
-                        ha="right",
-                        size=8,
-                        color=MUTED,
-                    )
-    fig.text(0.042, 0.056, LABEL, size=12, color=INK)
-    rejected = sum(r["save_rejections"] for r in index.values() if r["model"] == model)
+    fig.text(0.041, 0.95 / height, LABEL, size=11.5, color=INK)
     fig.text(
-        0.042,
-        0.026,
-        f"按全部输入 token 计分，含前 180 秒。每格独立冷启一次，各项以 % 表示。该布局回放共记录 {rejected:,} 次缓存池空间不足导致的保存拒绝。",
+        0.041,
+        0.3 / height,
+        "同一份请求清单按全局顺序排队：并发有空位就发最靠前且前序轮次已返回的那条，不等思考时间，发完为止；模拟每个调度步记一拍。"
+        "按整份清单的全部输入 token 计分，每格独立冷启，各项以 % 表示。\n"
+        "串行内容上限：清单按到达顺序逐条执行、缓存不限容量时可恢复的最深前缀。"
+        "串行构造可达：同样串行并预知未来，只用同等主存容量跨请求留存，受压时丢弃下次读取最晚的对象（Belady 式）构造出的可行调度。",
         size=10,
         color=MUTED,
     )
-    save(
-        fig,
-        dest
-        / ("01-pro-prefix-hits.png" if model == "pro" else "02-k3-prefix-hits.png"),
+    fig.savefig(dest / f"hits-{deployment}-{model}.png", dpi=190, facecolor="white")
+    plt.close(fig)
+
+
+def missing(cell):
+    """Percent of cross-node member queries that found no usable copy."""
+    members = cell.get("member_outcomes") or {}
+    total = sum(members.values())
+    if not total:
+        return "—"
+    return f"{100 * (members.get('both_miss', 0) + members.get('one_miss', 0)) / total:.2f}"
+
+
+def real(cells, runs, dest):
+    measured = {}
+    for path in runs.glob("*/result.json"):
+        arm, cap = path.parent.name.split("-")
+        measured[arm, int(cap)] = json.loads(path.read_text())
+    caps = sorted({cap for _, cap in measured})
+    if not caps:
+        return
+    # The heading and the footnote need the width of two panels.
+    width = 5.6 * max(len(caps), 2) + 4
+    fig, axes = plt.subplots(
+        1, len(caps), figsize=(width, 9.6), sharey=True, squeeze=False
     )
-
-
-def effective(index, dest):
-    fig, axes = plt.subplots(4, 6, figsize=(18.4, 13.8), sharey=True)
     fig.subplots_adjust(
-        left=0.087, right=0.989, top=0.81, bottom=0.12, hspace=0.72, wspace=0.21
+        left=1.9 / width, right=0.98, top=1 - 2.35 / 9.6, bottom=4.1 / 9.6, wspace=0.12
     )
-    fig.text(
-        0.04, 0.962, "外存有效容量与驻留字节构成", size=24, color=INK, weight="bold"
-    )
-    fig.text(
-        0.041,
-        0.925,
-        "8 个 TP8 副本  ·  第 6、10、14 分钟同步取 8 台缓存清单  ·  未来前缀统计至各负载最后一条请求",
-        color=MUTED,
-        size=13,
-    )
-    legend(fig, SPACE, 0.905)
-    for i, (model, trace) in enumerate(
-        (("pro", "kimi"), ("pro", "agentx"), ("k3", "kimi"), ("k3", "agentx"))
-    ):
-        for j, cap in enumerate(CAPS):
-            ax = axes[i, j]
-            axis(ax)
-            cells = [index[model, trace, a, cap] for a in ARMS]
-            stack(ax, cells, SPACE, "resident", "bytes_")
-            ax.set_title(f"{cap:g} GB / 副本", color=INK, fontsize=11, pad=4)
-            if j == 0:
-                ax.set_ylabel(
-                    ("K3.1-Pro" if model == "pro" else "K3") + " · " + TNAME[trace],
-                    weight="bold",
-                    color=INK,
-                    size=12,
-                )
-                ax.text(
-                    -0.05,
-                    -0.26,
-                    "实占 GB",
-                    size=8,
-                    color=MUTED,
-                    transform=ax.transAxes,
-                    ha="right",
-                )
-            for x, r in enumerate(cells):
-                val = pct(r["bytes_useful"], r["resident"])
-                ax.text(
-                    x,
-                    max(val / 2, 3),
-                    f"{val:.1f}",
-                    ha="center",
-                    va="center",
-                    size=9,
-                    color="white" if val > 7 else INK,
-                )
-                ax.text(
-                    x,
-                    -0.26,
-                    f"{r['resident'] / 24e9:,.0f}",
-                    ha="center",
-                    transform=ax.get_xaxis_transform(),
-                    size=8,
-                    color=MUTED,
-                )
-    fig.text(0.041, 0.059, LABEL, size=12, color=INK)
-    fig.text(
-        0.041,
-        0.033,
-        "按三个快照的实际字节加总。实占是平均每副本驻留 GB。每种对象的额外副本先单列；绿色标数为有效驻留占比（%）。",
-        size=10,
-        color=MUTED,
-    )
-    save(fig, dest / "03-effective-residency.png")
-
-
-def hour(dest, alignment):
-    fig, ax = plt.subplots(figsize=(12.6, 7.3))
-    fig.subplots_adjust(left=0.091, right=0.971, top=0.735, bottom=0.30)
+    sample = next(iter(measured.values()))
     heading(
         fig,
-        "双机 TP8　一小时会话负载的外存命中率",
-        "Kimi-K3.1-Pro + DSpark  ·  vLLM 0.35.0  ·  一副本，两台各四卡  ·  DCP1  ·  GPU 跨请求前缀读取关闭",
+        "Kimi-K3.1-Pro 跨机 TP8　同一份负载的模拟与真机",
+        "两个 4 卡 Pod 组成 1 个 TP8 副本  ·  Kimi 含图负载  ·  外部缓存命中，GPU 前缀读取关闭  ·  容量为十进制 GB / Pod",
+        [
+            Patch(color=TIERS[1][1], label="模拟"),
+            Line2D([], [], ls="", marker="D", ms=8, color=ORACLE, label="真机"),
+        ],
     )
-    colors = ["#355975", "#23837d", "#8bbfba"]
-    handles = [
-        Patch(color=c, label=label)
-        for c, label in zip(colors, ("A  PR #480", "B  公共改动", "C  加淘汰策略"))
-    ]
-    handles += [
-        Line2D([], [], c=ORACLE, ls="--", label=f"理论上界 {alignment['ceiling']:.2f}%")
-    ]
-    fig.legend(
-        handles=handles,
-        bbox_to_anchor=(0.036, 0.854),
-        loc="upper left",
-        ncols=5,
-        frameon=False,
-        fontsize=10,
-    )
-    axis(ax)
-    ax.set_ylim(0, 104)
-    levels = sorted(alignment["cells"], key=float)
-    ax.set_xlim(-0.55, len(levels) - 0.45)
-    ax.set_ylabel("外存恢复 token / 全部输入 token", color=INK)
-    ax.set_xticks(range(len(levels)), [f"{c} GB / Pod" for c in levels], size=12)
-    ax.axhline(alignment["ceiling"], color=ORACLE, ls="--", lw=1.2, zorder=2)
-    for i, cap in enumerate(levels):
-        for j, (arm, col) in enumerate(zip(ARMS, colors)):
-            runs = alignment["cells"][str(cap)][arm]
-            x = i - 0.21 + j * 0.21
-            y = runs["mean_pct"]
-            low, high = runs["range_pct"]
-            ax.bar(x, y, 0.16, color=col, zorder=3)
-            ax.errorbar(
-                x,
-                y,
-                yerr=[[max(0, y - low)], [max(0, high - y)]],
-                fmt="none",
-                lw=1.25,
-                capsize=4,
-                ecolor=INK,
-                zorder=4,
+    for j, cap in enumerate(caps):
+        ax = axes[0, j]
+        axis(ax)
+        ax.set_title(f"{cap:g} GB", color=INK, pad=9, size=12)
+        if j == 0:
+            ax.set_ylabel("外部缓存命中", weight="bold", color=INK, size=12)
+        for x, arm in enumerate(ARMS):
+            sim = cells.get(("tp8", "pro", "kimi", arm, cap))
+            run = measured.get((arm, cap))
+            if sim:
+                ax.bar(x, sim["ext_pct"], 0.72, color=TIERS[1][1], zorder=2)
+            if run:
+                ax.plot(x, run["ext_pct"], "D", ms=8, color=ORACLE, zorder=4)
+            cell = lambda field, fmt: " / ".join(  # noqa: E731
+                format(r[field], fmt) if r and field in r else "—" for r in (sim, run)
             )
-            ax.text(
+            notes(
+                ax,
                 x,
-                min(low, y - 2) - 3,
-                f"{y:.2f}",
-                ha="center",
-                va="center",
-                size=9.5,
-                weight="bold",
-                color=INK if arm == "C" else "white",
+                (
+                    (
+                        "命中 %",
+                        cell("ext_pct", ".1f"),
+                        dict(weight="bold", color=INK, size=10),
+                    ),
+                    (
+                        "GPU 忙 %",
+                        cell("gpu_busy_pct", ".0f"),
+                        dict(color=MUTED, size=9),
+                    ),
+                    ("耗时 s", cell("span_seconds", ",.0f"), dict(color=MUTED, size=9)),
+                    ("TTFT 中位 s", cell("ttft_p50", ".1f"), dict(color=MUTED, size=9)),
+                    ("完成请求", cell("requests", ",.0f"), dict(color=MUTED, size=8)),
+                    (
+                        "跨机缺成员 %",
+                        " / ".join(missing(r) if r else "—" for r in (sim, run)),
+                        dict(color=MUTED, size=9),
+                    ),
+                ),
+                j == 0,
             )
+    fig.text(0.041, 0.75 / 9.6, LABEL, size=11.5, color=INK)
     fig.text(
-        0.043,
-        0.154,
-        f"每档五次独立冷启，条形为均值，误差线为最小至最大值。{alignment['requests']:,} 条、{alignment['sessions']} 个会话，共 {alignment['input_tokens']:,} 个输入 token。",
-        fontsize=10.5,
-        color=INK,
-    )
-    fig.text(
-        0.043,
-        0.109,
-        "按归档发送时间到达，同会话等待上一轮完成。",
-        fontsize=10.5,
+        0.041,
+        0.38 / 9.6,
+        f"每格数字为 模拟 / 真机。两者用同一份 {sample['requests']:,.0f} 条的清单和同一套准入规则（32 并发），模拟的耗时按每个调度步 0.7 秒折算。"
+        "跨机缺成员 = 两个 Pod 的检查点成员查询中 one_miss + both_miss 的占比（PR #481 起才有该查询）。",
+        size=10,
         color=MUTED,
     )
-    fig.text(
-        0.043,
-        0.064,
-        "原生 AsyncScheduler，双端各两个 NUMA 池、共八个保存 rank。计算与复制使用耗时模型；按会话等到上轮完成。",
-        fontsize=10.5,
-        color=MUTED,
-    )
-    save(fig, dest / "04-hour-external-hits.png")
-
-
-def save(fig, path):
-    fig.savefig(path, dpi=205, facecolor="white", metadata={"Title": path.stem})
+    fig.savefig(dest / "real-vs-sim-tp8-pro.png", dpi=190, facecolor="white")
     plt.close(fig)
 
 
 def main():
-    cli = argparse.ArgumentParser()
-    cli.add_argument("scored", type=Path)
+    cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("dest", type=Path)
-    args = cli.parse_args()
+    cli.add_argument("roots", type=Path, nargs="*", help="matrix.py output directories")
+    cli.add_argument("--real", type=Path, help="directory of scored HTTP runs")
+    a = cli.parse_args()
     fonts = {f.name for f in fontManager.ttflist}
     plt.rcParams["font.family"] = next(
         f for f in ("Hiragino Sans GB", "PingFang SC", "Noto Sans CJK SC") if f in fonts
     )
-    scored = json.loads(args.scored.read_text())
-    index = {key(r): r for r in scored}
-    args.dest.mkdir(exist_ok=True, parents=True)
-    assert len(index) == len(scored) == 72
-    for model in ("pro", "k3"):
-        hits(index, model, args.dest)
-    effective(index, args.dest)
-    hour(args.dest, json.loads((args.scored.parent / "hour.json").read_text()))
+    a.dest.mkdir(parents=True, exist_ok=True)
+    cells = load(a.roots)
+    for deployment, model in sorted({k[:2] for k in cells}):
+        hits(cells, deployment, model, a.dest)
+    if a.real:
+        real(cells, a.real, a.dest)
 
 
 if __name__ == "__main__":

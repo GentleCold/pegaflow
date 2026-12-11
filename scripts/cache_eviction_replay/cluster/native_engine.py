@@ -1,7 +1,7 @@
-"""Exercise the released AsyncScheduler with a timing-only GPU executor."""
+"""Exercise the released AsyncScheduler one scheduler step per tick."""
 
 import json
-from collections import Counter, deque
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -127,17 +127,20 @@ def build(a, profile, kv, conn, nodes):
 
 @dataclass
 class Batch:
-    end: float
     result: SchedulerOutput
     ids: list[str]
     samples: list[list[int]]
-    posted: object = None
 
 
 class Replica:
-    """One vLLM scheduler and timed executor, regardless of its cache endpoint count."""
+    """One vLLM scheduler, regardless of its cache endpoint count.
 
-    def __init__(self, index, a, profile, kv, conn, server, nodes, timing):
+    As in the engine core, up to two scheduled batches are outstanding. Every
+    tick finishes the oldest one, so each replica advances by one scheduler
+    step per tick whatever the batch holds.
+    """
+
+    def __init__(self, index, a, profile, kv, conn, server, nodes):
         self.index = index
         self.sched = build(a, profile, kv, conn, nodes)
         self.queues = RankWorkers(nodes, a.instance)
@@ -149,22 +152,10 @@ class Replica:
         # Request copies the input before scheduling. All token identity is in block_hashes.
         self.prompt_zeros = np.zeros(a.max_model_len, dtype=np.int32)
         self.options = SamplingParams(temperature=0.0, max_tokens=1)
-        self.saves = deque()
-        # Ranks that own the same namespaces submit equal logical byte counts.
-        self.rank_save_bytes = set()
-        for node in nodes:
-            groups = node.layout.namespaces
-            for rank in range(node.tp):
-                self.rank_save_bytes.add(
-                    tuple(
-                        ns.page_bytes * len(ns.layers) if ns.roles[rank][1] else 0
-                        for ns in groups
-                    )
-                )
         self.jobs = deque()
-        self.posts = deque()
-        self.io = deque()
-        self.gpu_end = self.io_end = 0.0
+        # Requests whose loads the last finished batch issued.
+        self.loading = set()
+        self.busy_ticks = 0
         self.dump = {}
         self.stats = dict(
             saves=0,
@@ -175,7 +166,6 @@ class Replica:
             max_batch_tokens=0,
             max_inflight_batches=0,
         )
-        self.timing = timing
 
     def admit(self, n, now, row, keys, status):
         self.dump[n] = dict(
@@ -234,7 +224,7 @@ class Replica:
     def schedule(self, now):
         while len(self.jobs) < 2 and self.sched.should_schedule():
             if (
-                (self.jobs or self.saves)
+                self.jobs
                 and self.conn.has_pending_saves()
                 and not (
                     self.sched.has_unfinished_requests()
@@ -249,33 +239,13 @@ class Replica:
             ids = list(result.num_scheduled_tokens)
             for rid in set(ids) | {load.req_id for load in plan.loads}:
                 self.record_hit(rid, now, plan.loads)
-            duration = 0.0
             samples = []
-            for rid, count in result.num_scheduled_tokens.items():
+            for rid in ids:
                 req = self.sched.requests[rid]
-                start = req.num_computed_tokens - count
-                uncached = min(count, max(0, req.num_prompt_tokens - start))
-                duration += uncached * self.timing["forward_seconds_per_token"]
-                duration += (
-                    uncached
-                    * (2 * start + uncached)
-                    * self.timing["attention_seconds_per_pair"]
+                samples.append(
+                    [1] if req.num_computed_tokens >= req.num_prompt_tokens else []
                 )
-                samples.append([1] if start + count >= req.num_prompt_tokens else [])
-            if ids:
-                duration += self.timing["batch_seconds"]
-            start = max(now, self.gpu_end)
-            if not ids and not plan.loads and self.io:
-                duration = max(duration, self.io[0][0] - start)
-            self.gpu_end = start + max(duration, 0.00001)
-            batch = Batch(self.gpu_end, result, ids, samples)
-            self.jobs.append(batch)
-            work = result.total_num_scheduled_tokens
-            lead = min(
-                self.timing["post_lead_limit"],
-                work * self.timing["post_lead_per_token"],
-            )
-            self.posts.append((max(start, self.gpu_end - lead), batch))
+            self.jobs.append(Batch(result, ids, samples))
             st = self.stats
             st["native_steps"] += 1
             st["max_batch_tokens"] = max(
@@ -286,78 +256,41 @@ class Replica:
             st["saves0"] += sum(i == 0 for i, _, _ in plan.saves)
             st["saves_ck"] += sum(i != 0 for i, _, _ in plan.saves)
 
-    def finish_saves(self, now):
-        while self.saves and self.saves[0][0] <= now:
-            _, plan = self.saves.popleft()
-            self.queues.submit(plan)
-
-    def enqueue_save(self, available, plan, now):
-        # Empty steps advance the watermark only after preceding saves complete.
-        end = max(available, self.saves[-1][0]) if self.saves else available
-        if plan.saves:
-            counts = Counter(g for g, _, _ in plan.saves)
-            size = max(
-                sum(count * rank[g] for g, count in counts.items())
-                for rank in self.rank_save_bytes
-            )
-            end += (
-                self.timing["save_start_seconds"]
-                + size * self.timing["save_seconds_per_byte"]
-            )
-        self.saves.append((end, plan))
-        self.finish_saves(now)
-
-    def post_forward(self, now):
-        while self.posts and self.posts[0][0] <= now:
-            _, batch = self.posts.popleft()
-            plan = batch.result.kv_connector_metadata.plan
-            if plan.loads:
-                sizes = self.nodes[0].layout.namespaces
-                byte_count = sum(
-                    sizes[g].page_bytes * len(sizes[g].layers)
-                    for load in plan.loads
-                    for g, _, _ in load.blocks
-                )
-                self.io_end = (
-                    max(now, self.io_end)
-                    + self.timing["load_start_seconds"]
-                    + byte_count * self.timing["load_seconds_per_byte"]
-                )
-                self.stats["loads"] += self.server.load(self.instance, plan.loads)
-                self.io.append((self.io_end, plan.loads))
-            available = batch.end if plan.saves else now
-            self.enqueue_save(available, plan, now)
-            recv = set()
-            while self.io and self.io[0][0] <= now:
-                _, loads = self.io.popleft()
-                recv.update(load.req_id for load in loads)
-            batch.posted = KVConnectorOutput(
-                finished_recving=recv,
-                kv_connector_worker_meta=PegaWorkerMetadata(self.queues.through()),
-            )
-
     def complete(self, now):
+        """Finish the oldest batch and return the requests that ended with it."""
+        if not self.jobs:
+            return []
+        batch = self.jobs.popleft()
+        self.busy_ticks += bool(batch.ids)
+        plan = batch.result.kv_connector_metadata.plan
+        # Host copies take a small part of a step: loads issued by one batch
+        # are reported with the next, and this batch's saves are stored before
+        # the next step is scheduled.
+        received, self.loading = self.loading, set()
+        if plan.loads:
+            self.stats["loads"] += self.server.load(self.instance, plan.loads)
+            self.loading = {load.req_id for load in plan.loads}
+        output = ModelRunnerOutput(
+            batch.ids,
+            batch.samples,
+            kv_connector_output=KVConnectorOutput(
+                finished_recving=received,
+                kv_connector_worker_meta=PegaWorkerMetadata(self.queues.through()),
+            ),
+        )
+        # A later in-flight batch can also mention an already finished request.
+        live = [rid for rid in batch.ids if rid in self.sched.requests]
+        self.sched.update_from_output(batch.result, output)
+        self.queues.submit(plan)
         completed = []
-        while self.jobs and self.jobs[0].end <= now:
-            batch = self.jobs.popleft()
-            if batch.posted is None:
-                raise RuntimeError("GPU completion before host post-forward")
-            output = ModelRunnerOutput(
-                batch.ids,
-                batch.samples,
-                kv_connector_output=batch.posted,
-            )
-            # A later in-flight batch can also mention an already finished request.
-            live = [rid for rid in batch.ids if rid in self.sched.requests]
-            self.sched.update_from_output(batch.result, output)
-            for rid in live:
-                if rid not in self.sched.requests:
-                    self.dump[int(rid)]["prefill_end"] = now
-                    completed.append(int(rid))
+        for rid in live:
+            if rid not in self.sched.requests:
+                self.dump[int(rid)]["prefill_end"] = now
+                completed.append(int(rid))
         return completed
 
     def finish(self):
-        if self.saves or self.io or self.jobs or self.sched.has_requests():
+        if self.loading or self.jobs or self.sched.has_requests():
             raise RuntimeError(f"replica {self.index} stopped with pending work")
         self.stats["worker_rpcs"] = self.queues.finish()
         self.conn.on_saved_through(self.queues.last_step)
