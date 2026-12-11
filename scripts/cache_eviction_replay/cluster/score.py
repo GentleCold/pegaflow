@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import mean
 
 from matrix import GPU_KV_BYTES_PER_RANK, digest, input_manifest, inputs
+from page_paths import PagePaths
 from replay_clock import CLOCK
 from turns import Turns
 
@@ -24,7 +25,7 @@ def ident(r):
 
 
 class Trace:
-    def __init__(self, model, trace, window):
+    def __init__(self, model, trace, window, cache_dir=None):
         work_dir, drive_dir = inputs(model, trace, window)
         work, drive, fin = (
             work_dir / "work.jsonl",
@@ -39,17 +40,14 @@ class Trace:
             (r for r in rows(drive) if "si" in r), key=lambda r: r["t0"]
         )
         self.turns = Turns(self.drive, drive)
-        self.paths = {}
         self.parents = {}
         self.page = 768 if model == "k3" else 1408
-        for w in rows(work):
-            assert (
-                w["compact"]
-                and w["global_page_hashes"]
-                and w["page_tokens"] == self.page
-            )
-            for _, sid, j, path in w["reqs"]:
-                self.paths[w["si"], sid, j] = path
+        if cache_dir is None:
+            from tempfile import TemporaryDirectory
+
+            self._tmp = TemporaryDirectory()
+            cache_dir = self._tmp.name
+        self.paths = PagePaths(work, self.page, cache_dir, self.hashes["work"])
         seen = set()
         self.bound = 0
         for r in self.drive:
@@ -224,15 +222,23 @@ def score(out, model, trace, arm, cap, ref):
     snaps = {}
     sizes = d["object_bytes"]
     if not split:
-        for t in (360, 600, 840):
+        remaining = sorted(admissions, key=admissions.__getitem__)
+        future = set()
+        for t in (840, 600, 360):
             assert float((out / f"resident-{t}.clock").read_text()) == t
             groups, copies, physical = read_snapshot(
                 out, t, sizes, d["rdma_byte_divisor"]
             )
-            future = set()
-            for n, r in enumerate(ref.drive):
-                if n in admissions and admissions[n] >= t:
-                    future.update(ref.paths[ident(r)][: (r["prompt"] - 1) // bt])
+            while remaining and admissions[remaining[-1]] >= t:
+                row = ref.drive[remaining.pop()]
+                path = ref.paths[ident(row)]
+                count = min(len(path), (row["prompt"] - 1) // bt)
+                page = path[count - 1] if count else None
+                # Prefix hashes form a tree verified when the trace opens.
+                # Reaching a visited page also covers every ancestor.
+                while page is not None and page not in future:
+                    future.add(page)
+                    page = ref.parents[page]
             snaps[t] = classify(groups, copies, sizes, ref.parents, future)
             byt.update(snaps[t])
         _, _, final = read_snapshot(out, "final", sizes, d["rdma_byte_divisor"])
@@ -274,41 +280,44 @@ def score(out, model, trace, arm, cap, ref):
             for key in ("unused", "extra", "useful", "mla", "kda", "swa")
         },
         save_rejections=sum(d["rejected"]),
+        fetch_staging_rejections=sum(d["fetch_pressure"]),
+        fetch_disconnected=sum(d["fetch_disconnected"]),
         refreshes=d["refreshes"],
         comparisons=sum(n["endpoint_comparisons"] for n in d["per_node"]),
         mismatches=sum(n["endpoint_mismatches"] for n in d["per_node"]),
         keep_step=d["per_node"][0]["keep_step"],
         replay_seconds=d["replay_seconds"],
+        wall_seconds=float((out / "wall-seconds").read_text()),
         skipped_idle_seconds=d["skipped_idle_seconds"],
         raw=str(out),
     )
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("root", type=Path)
-    args = cli.parse_args()
-    plan = json.loads((args.root / "plan.json").read_text())
+def write_scores(root, deployment="all"):
+    plan = json.loads((root / "plan.json").read_text())
     assert plan["clock"] == CLOCK
     assert plan["input_manifest"] == input_manifest(plan["window"])
-    dest = args.root / "results"
+    dest = root / "results"
     dest.mkdir(exist_ok=True)
     refs = {}
     scored = []
     split_rows = {}
     routes = {}
     for model, trace, arm, cap, rep in plan["cells"]:
+        if (
+            deployment == "hour"
+            and model != "hour"
+            or deployment == "8p"
+            and model == "hour"
+        ):
+            continue
         key = model, trace
         if key not in refs:
-            refs[key] = Trace(model, trace, plan["window"])
+            refs[key] = Trace(model, trace, plan["window"], root / ".inputs")
         ref = refs[key]
         split = model == "hour"
         folder = (
-            args.root
-            / (f"hour-repeats/{rep}" if split else "cells")
-            / model
-            / trace
-            / arm
+            root / (f"hour-repeats/{rep}" if split else "cells") / model / trace / arm
         )
         leaf = folder / f"{'stride' if arm == 'C' else 'base'}-{cap}GB"
         if (leaf / "exit").read_text().strip() != "0":
@@ -331,7 +340,14 @@ def main():
             split_rows.setdefault(str(cap), {}).setdefault(arm, []).append(row)
         else:
             scored.append(row)
-    assert len(scored) == 72 and len(plan["cells"]) == 117
+    assert len(plan["cells"]) == 117
+    if deployment != "hour":
+        assert len(scored) == 72
+    if deployment != "8p":
+        assert (
+            sum(len(runs) for arms in split_rows.values() for runs in arms.values())
+            == 45
+        )
     summary = {}
     for cap, arms in split_rows.items():
         summary[cap] = {}
@@ -341,26 +357,38 @@ def main():
             summary[cap][arm] = dict(
                 mean_pct=mean(rates), range_pct=[min(rates), max(rates)], runs=runs
             )
-    cohort = refs["hour", "kimi"]
-    (dest / "hour.json").write_text(
-        json.dumps(
-            dict(
-                cells=summary,
-                input_tokens=cohort.tokens,
-                requests=len(cohort.drive),
-                sessions=len({ident(r)[:2] for r in cohort.drive}),
-                ceiling=100 * cohort.bound / cohort.tokens,
-            ),
-            indent=2,
+    if split_rows:
+        cohort = refs["hour", "kimi"]
+        (dest / "hour.json").write_text(
+            json.dumps(
+                dict(
+                    cells=summary,
+                    input_tokens=cohort.tokens,
+                    requests=len(cohort.drive),
+                    sessions=len({ident(r)[:2] for r in cohort.drive}),
+                    ceiling=100 * cohort.bound / cohort.tokens,
+                ),
+                indent=2,
+            )
         )
+    if scored:
+        (dest / "scored.json").write_text(json.dumps(scored, indent=2))
+        cols = [k for k, v in scored[0].items() if not isinstance(v, (list, dict))]
+        with (dest / "scored.csv").open("w") as f:
+            w = csv.DictWriter(f, cols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(scored)
+    print(
+        f"Audited {len(scored)} 8P cells and {sum(len(r) for a in split_rows.values() for r in a.values())} hour runs"
     )
-    (dest / "scored.json").write_text(json.dumps(scored, indent=2))
-    cols = [k for k, v in scored[0].items() if not isinstance(v, (list, dict))]
-    with (dest / "scored.csv").open("w") as f:
-        w = csv.DictWriter(f, cols, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(scored)
-    print("Audited all 72 full-trace cells and 45 independent hour runs")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("root", type=Path)
+    cli.add_argument("--deployment", choices=("all", "hour", "8p"), default="all")
+    args = cli.parse_args()
+    write_scores(args.root, args.deployment)
 
 
 if __name__ == "__main__":

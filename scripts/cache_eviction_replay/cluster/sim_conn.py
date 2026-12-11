@@ -21,7 +21,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -30,6 +30,7 @@ from pathlib import Path
 from pegaflow.connector_v2 import layout as layout_mod
 from pegaflow.connector_v2 import semantics as sem
 from replay_clock import CLOCK, CLOCK_RATE, ReplayClock
+from routing import PrefixRouter, projected_routes
 from transport_audit import check_transport
 from turns import Turns
 
@@ -42,7 +43,6 @@ OBJECT_BITS = 2
 
 NS = [bytes([0x40 + g]) * 32 for g in range(1 + len(GROUPS))]
 LAYERS = int(os.environ.get("SIM_REAL_LAYERS", "8"))
-SAVE_BATCH = int(os.environ.get("SIM_REAL_SAVE_BATCH", "4096"))
 
 
 def metrics(port):
@@ -90,14 +90,25 @@ def metrics(port):
     return out
 
 
-def pfx(o):
-    return o.to_bytes(8, "little") + b"\x00" * 24
+def read_frame(sock, n):
+    if not n:
+        return b""
+    body = sock.recv(n)
+    if len(body) == n:
+        return body
+    body = bytearray(body)
+    while len(body) < n:
+        chunk = sock.recv(n - len(body))
+        if not chunk:
+            raise EOFError("cache replay server closed during a reply")
+        body.extend(chunk)
+    return body
 
 
 class Node:
     """One real pegaflow-server, addressed only through its public RPCs."""
 
-    def __init__(self, endpoint, layout, scale, tp, schema_path):
+    def __init__(self, endpoint, layout, scale, tp, schema_path, control):
         import grpc
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
         from pegaflow import EngineRpcClient
@@ -113,7 +124,32 @@ class Node:
                 pool.FindMessageTypeByName("pegaflow." + name)
             )
 
+        def local_call(op, name):
+            parse = message_type(name).FromString
+
+            def call(data, timeout):
+                control.sendall(op + struct.pack("<I", len(data)) + data)
+                status, n = struct.unpack("<BI", read_frame(control, 5))
+                payload = read_frame(control, n)
+                if status:
+                    raise RuntimeError(payload.decode())
+                return parse(bytes(payload))
+
+            return call
+
         channel = grpc.insecure_channel(endpoint)
+        self.query_type = message_type("QueryObjectRequest")
+        self.query_call = local_call(b"Q", "QueryObjectResponse")
+        self.query_headers = {}
+        for ns in layout.namespaces:
+            msg = self.query_type()
+            msg.keys.add(namespace=ns.namespace, prefix=bytes(32))
+            self.query_headers[ns.namespace] = msg.SerializeToString()[:-32]
+        self.save_type = message_type("ReplaySaves")
+        self.rank_writes = message_type("ReplayRankWrites")
+        self.save_headers = {}
+        self.save_call = local_call(b"S", "ReplaySaved")
+
         self.peer_type = message_type("ReplayPeer")
         self.connect_call = channel.unary_unary(
             "/pegaflow.ReplayRanks/ConnectPeer",
@@ -121,29 +157,14 @@ class Node:
             response_deserializer=message_type("ReplayConnected").FromString,
         )
         self.batch_type = message_type("ReplayRankBatch")
-        self.load_call = channel.unary_unary(
-            "/pegaflow.ReplayRanks/Load",
-            request_serializer=self.batch_type.SerializeToString,
-            response_deserializer=message_type("ReplayRankCounts").FromString,
-        )
+        self.load_call = local_call(b"L", "ReplayRankCounts")
         self.probe_headers = []
         for ns in layout.namespaces:
             field = self.batch_type()
             field.keys.add(namespace=ns.namespace, prefix=bytes(32))
             self.probe_headers.append(field.SerializeToString()[:-32])
-        self.local_members = channel.unary_unary(
-            "/pegaflow.ReplayRanks/LocalMembers",
-            response_deserializer=message_type("ReplayLocalMembers").FromString,
-        )
-        self.available_members = channel.unary_unary(
-            "/pegaflow.ReplayRanks/AvailableMembers",
-            request_serializer=self.batch_type.SerializeToString,
-            response_deserializer=message_type("ReplayLocalMembers").FromString,
-        )
-        self.probe = HybridProbe(channel, message_type)
+        self.local_members = local_call(b"P", "ReplayLocalMembers")
         self.connected_peers = []
-        self.rank_clients = [EngineRpcClient(f"http://{endpoint}") for _ in range(tp)]
-        self.workers = ThreadPoolExecutor(max_workers=tp)
         self.layout = layout
         self.tp = tp
         self.slices = [int(ns.page_bytes * scale) for ns in layout.namespaces]
@@ -187,14 +208,70 @@ class Node:
             self.probe_instance + b"".join(groups), timeout=30
         ).present
 
+    def save_group(self, instance, groups):
+        from google.protobuf.internal.encoder import _VarintBytes
+
+        msg = bytearray(self.save_type(instance_id=instance).SerializeToString())
+        order = []
+        for ranks, writes in groups:
+            group = bytearray(self.rank_writes(devices=ranks).SerializeToString())
+            order.extend(ranks)
+            for (ns, key), region, spans in writes:
+                ident = ns, region, spans
+                pair = self.save_headers.get(ident)
+                if pair is None:
+                    proto = self.rank_writes()
+                    w = proto.writes.add(region_idx=region)
+                    w.key.namespace = ns
+                    w.key.prefix = marker = bytes(range(32))
+                    w.span.extend(spans[i : i + 16] for i in range(0, len(spans), 16))
+                    header, trailer = proto.SerializeToString().split(marker)
+                    self.save_headers[ident] = pair = (header, trailer)
+                header, trailer = pair
+                group.extend(header)
+                group.extend(key)
+                group.extend(trailer)
+            msg.extend(b"\x12" + _VarintBytes(len(group)))
+            msg.extend(group)
+        results = self.save_call(bytes(msg), timeout=60).statuses
+        return dict(zip(order, results, strict=True))
+
+    def query_object(self, instance, keys, prefix, qid="", candidates=None):
+        from itertools import groupby
+        from operator import itemgetter
+        from pegaflow import QueryLoading, QueryReady
+
+        msg = self.query_type(instance_id=instance, prefix_search=prefix, query_id=qid)
+        if candidates:
+            for ranges in candidates:
+                candidate = msg.candidates.add()
+                for start, end in ranges:
+                    candidate.ranges.add(start=start, end=end)
+        chunks = [msg.SerializeToString()]
+        for ns, group in groupby(keys, itemgetter(0)):
+            header = self.query_headers[ns]
+            chunks.extend((header, header.join(map(itemgetter(1), group))))
+        reply = self.query_call(b"".join(chunks), timeout=60)
+        if not reply.status.ok:
+            raise RuntimeError(reply.status.message)
+        outcome = reply.WhichOneof("outcome")
+        if outcome == "loading":
+            return reply.query_id, QueryLoading()
+        if outcome != "ready":
+            raise ValueError("query reply without outcome")
+        ready = reply.ready
+        return reply.query_id, QueryReady(
+            ready.num_hit_blocks, ready.lease, list(ready.hit_positions)
+        )
+
     def register(self, instance):
         self.probe_instance = self.batch_type(instance_id=instance).SerializeToString()
-        for rank, client in enumerate(self.rank_clients):
+        for rank in range(self.tp):
             roles = [
                 dict(ns.role(rank), slice_bytes=size)
                 for ns, size in zip(self.layout.namespaces, self.slices, strict=True)
             ]
-            client.register_context_v2(
+            self.cli.register_context_v2(
                 instance, rank, roles, [(b"", self.region_bytes, "replay")], "direct"
             )
 
@@ -202,62 +279,6 @@ class Node:
         for peer in endpoints:
             self.connect_call(self.peer_type(address=peer), timeout=30)
             self.connected_peers.append(peer)
-
-    def save(self, instance, objs):
-        objs = list(dict.fromkeys(objs))
-        unconfirmed = set()
-        for i in range(0, len(objs), SAVE_BATCH):
-            part = objs[i : i + SAVE_BATCH]
-            entries = [
-                (
-                    o & ((1 << OBJECT_BITS) - 1),
-                    (
-                        (
-                            self.layout.namespaces[
-                                o & ((1 << OBJECT_BITS) - 1)
-                            ].namespace,
-                            pfx(o >> OBJECT_BITS),
-                        ),
-                        0,
-                        self.spans[o & ((1 << OBJECT_BITS) - 1)],
-                    ),
-                )
-                for o in part
-            ]
-            futures = []
-            for rank, client in enumerate(self.rank_clients):
-                writes = []
-                for gid, entry in entries:
-                    if self.layout.namespaces[gid].roles[rank][1]:
-                        writes.append(entry)
-                        self.rank_saves[rank][gid] += 1
-                if writes:
-                    futures.append(
-                        (
-                            rank,
-                            self.workers.submit(
-                                client.save_objects, instance, rank, writes
-                            ),
-                        )
-                    )
-            for rank, future in futures:
-                try:
-                    future.result()
-                except ValueError as exc:
-                    if not str(exc).startswith(
-                        "save_objects rejected: Internal error: storage error: pinned pool exhausted while allocating "
-                    ):
-                        raise
-                    self.rejected += 1
-                    unconfirmed.update(
-                        o
-                        for o in part
-                        if self.layout.namespaces[o & ((1 << OBJECT_BITS) - 1)].roles[
-                            rank
-                        ][1]
-                    )
-        self.saved.update(o for o in objs if o not in unconfirmed)
-        return unconfirmed
 
     def load(self, instance, plans):
         if not plans:
@@ -269,11 +290,11 @@ class Node:
         ]
         keys = [(i, key) for plan in plans for i, key, _ in plan.blocks]
         request = self.batch_type(instance_id=instance, ranks=self.tp, leases=leases)
+        payload = bytearray(request.SerializeToString())
         for group, key in keys:
-            request.keys.add(
-                namespace=self.layout.namespaces[group].namespace, prefix=key
-            )
-        reply = self.load_call(request, timeout=60)
+            payload.extend(self.probe_headers[group])
+            payload.extend(key)
+        reply = self.load_call(bytes(payload), timeout=60)
         if list(reply.objects) != [len(keys)] * self.tp:
             raise RuntimeError(
                 f"unexpected per-rank load counts: {list(reply.objects)}"
@@ -324,7 +345,7 @@ class Fleet:
         self.host = host
         self.tp = tp
         self.logs = logs
-        self.control_pool = ThreadPoolExecutor(max_workers=8)
+        self.control = []
 
     def start(
         self,
@@ -336,20 +357,22 @@ class Fleet:
         shards,
         pool_devices,
         owner_index,
-        residency=None,
         blockwise_alloc=False,
     ):
         meta_exe = exe.replace("pegaflow-server", "pegaflow-metaserver")
         os.makedirs(self.logs, exist_ok=True)
         meta_log = os.path.join(self.logs, "meta.log")
         env = os.environ.copy()
+        if self.share_cache:
+            # Keep the product reconnect behavior and trace the QPs affected by pressure.
+            env["RUST_LOG"] = (
+                env.get("RUST_LOG", "warn") + ",pegaflow_transfer::rc_backend=info"
+            )
         clock_path = Path(self.logs) / "trace-clock"
         if clock_path.is_file():
             env["PEGAFLOW_TRACE_CLOCK"] = str(clock_path.resolve())
         env.pop("PEGAFLOW_REPLAY_OWNER_INDEX", None)
         env.pop("PEGAFLOW_REPLAY_MLA_RESIDENCY", None)
-        if residency is not None:
-            env["PEGAFLOW_REPLAY_MLA_RESIDENCY"] = residency.name
         if owner_index is not None:
             env["PEGAFLOW_REPLAY_OWNER_INDEX"] = owner_index.name
         self.meta = subprocess.Popen(
@@ -381,73 +404,76 @@ class Fleet:
             log = os.path.join(self.logs, f"server-{i}.log")
             if pool_devices:
                 env["CUDA_VISIBLE_DEVICES"] = pool_devices[i % len(pool_devices)]
-            proc = subprocess.Popen(
-                [
-                    exe,
-                    "--addr",
-                    f"{self.host}:{port}",
-                    "--http-addr",
-                    f"127.0.0.1:{port + 1000}",
-                    "--pool-size",
-                    str(pool_bytes),
-                    "--pool-shards",
-                    str(shards),
-                    *(["--blockwise-alloc"] if blockwise_alloc else []),
-                    "--noop-copies",
-                    "--disable-numa-affinity",
-                    "--enable-prometheus",
-                    *(
-                        []
-                        if not self.share_cache
-                        else [
-                            "--metaserver-addr",
-                            f"http://127.0.0.1:{meta_port}",
-                            "--nics",
-                            nics,
-                        ]
-                    ),
-                    "--log-level",
-                    os.environ.get("SIM_SERVER_LOG_LEVEL", "warn"),
-                ],
-                stdout=open(log, "w"),
-                stderr=subprocess.STDOUT,
-                env=env,
-            )
+            control, child = socket.socketpair()
+            control.settimeout(45)
+            self.control.append(control)
+            with child:
+                proc = subprocess.Popen(
+                    [
+                        exe,
+                        "--addr",
+                        f"{self.host}:{port}",
+                        "--http-addr",
+                        f"127.0.0.1:{port + 1000}",
+                        "--pool-size",
+                        str(pool_bytes),
+                        "--pool-shards",
+                        str(shards),
+                        *(["--blockwise-alloc"] if blockwise_alloc else []),
+                        *(
+                            [
+                                "--max-reclaim-bytes",
+                                str(
+                                    (4 << 30)
+                                    // int(os.environ["PEGAFLOW_REPLAY_BYTE_DIVISOR"])
+                                ),
+                            ]
+                            if os.environ["REPLAY_PRO_DEMAND"] == "1"
+                            else []
+                        ),
+                        "--noop-copies",
+                        "--disable-numa-affinity",
+                        "--enable-prometheus",
+                        *(
+                            []
+                            if not self.share_cache
+                            else [
+                                "--metaserver-addr",
+                                f"http://127.0.0.1:{meta_port}",
+                                "--nics",
+                                nics,
+                            ]
+                        ),
+                        "--log-level",
+                        os.environ.get("SIM_SERVER_LOG_LEVEL", "warn"),
+                    ],
+                    stdout=open(log, "w"),
+                    stderr=subprocess.STDOUT,
+                    env={**env, "PEGAFLOW_REPLAY_CONTROL": "1"},
+                    stdin=child,
+                )
             self.procs.append(proc)
 
+    def control_requests(self, command):
+        # Issue the same virtual-clock barrier on every server before waiting for replies.
+        for channel in self.control:
+            channel.sendall(command)
+        results = []
+        for channel in self.control:
+            reply = bytearray()
+            while len(reply) < 8:
+                part = channel.recv(8 - len(reply))
+                if not part:
+                    raise RuntimeError("replay server closed its control socket")
+                reply.extend(part)
+            results.append(int.from_bytes(reply, "little"))
+        return results
+
     def collect_inflight(self):
-        from urllib.request import Request, urlopen
-
-        def collect(node):
-            port = self.base_port + node + 1000
-            req = Request(f"http://127.0.0.1:{port}/replay/gc", method="POST")
-            with urlopen(req, timeout=30) as reply:
-                return int(json.load(reply))
-
-        return sum(self.control_pool.map(collect, range(len(self.procs))))
+        return sum(self.control_requests(b"G"))
 
     def drained(self):
-        from urllib.request import urlopen
-
-        def check(node):
-            port = self.base_port + node + 1000
-            with urlopen(
-                f"http://127.0.0.1:{port}/replay/drained", timeout=30
-            ) as reply:
-                if not json.load(reply):
-                    return False
-            gauges = metrics(port)
-            if "error" in gauges or not gauges:
-                raise RuntimeError(
-                    f"Could not read replay drain gauges on port {port}: {gauges}"
-                )
-            # A partial object stays resident until a later save or a trace GC tick.
-            return not any(
-                gauges.get(key, 0)
-                for key in ("pegaflow_transfer_lock_active", "pegaflow_backup_role")
-            )
-
-        return all(list(self.control_pool.map(check, range(len(self.procs)))))
+        return all(self.control_requests(b"D"))
 
     def wait_ready(self):
         # Initializing all ranks and pinning large pools takes place before
@@ -485,7 +511,9 @@ class Fleet:
         deadline = time.monotonic() + 180
         while True:
             try:
-                node = Node(endpoint, layout, scale, self.tp, schema_path)
+                node = Node(
+                    endpoint, layout, scale, self.tp, schema_path, self.control[i]
+                )
                 break
             except PegaFlowError as exc:
                 if time.monotonic() >= deadline:
@@ -502,7 +530,8 @@ class Fleet:
         return node
 
     def close(self):
-        self.control_pool.shutdown()
+        for connection in self.control:
+            connection.close()
         processes = self.procs + ([self.meta] if self.meta else [])
         for proc in processes:
             if proc.poll() is None:
@@ -513,46 +542,6 @@ class Fleet:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-
-
-class PrefixRouter:
-    """Apply the 3P1D proxy's cache-aware policy to chained replay page keys."""
-
-    def __init__(self, replicas, page_tokens):
-        self.page_tokens = page_tokens
-        self.capacity = 4096 * 640 // page_tokens
-        self.trees = [OrderedDict() for _ in range(replicas)]
-        self.load = [0] * replicas
-        self.why = {"picks": 0, "balance": 0, "cache": 0, "load": 0}
-
-    def pick(self, keys, prompt_tokens, now):
-        matches = [
-            next((i for i, key in enumerate(keys) if key not in tree), len(keys))
-            for tree in self.trees
-        ]
-        nodes = range(len(self.load))
-        least = min(nodes, key=lambda n: (self.load[n], len(self.trees[n]), n))
-        best = max(nodes, key=lambda n: (matches[n], -self.load[n], -n))
-        low, high = min(self.load), max(self.load)
-        if high - low > 2 and high > 1.5 * low:
-            node, reason = least, "balance"
-        elif matches[best] * self.page_tokens > 0.5 * prompt_tokens:
-            node, reason = best, "cache"
-        else:
-            node, reason = least, "load"
-        tree = self.trees[node]
-        for key in keys:
-            tree[key] = None
-            tree.move_to_end(key)
-        while len(tree) > self.capacity:
-            tree.popitem(last=False)
-        self.load[node] += 1
-        self.why["picks"] += 1
-        self.why[reason] += 1
-        return node
-
-    def release(self, node):
-        self.load[node] -= 1
 
 
 # ------------------------------------------------------------------ connector
@@ -572,7 +561,10 @@ def make_layout(tp, profile):
                 ReplayNamespace(
                     gid=g["gid"],
                     group=sem.Group(
-                        g["kind"], g.get("block_tokens", BT), g.get("window_tokens", 0)
+                        g["kind"],
+                        g.get("block_tokens", BT),
+                        g.get("window_tokens", 0),
+                        g.get("window_at_request_end", False),
                     ),
                     hash_scale=g.get("hash_scale", 1),
                     layers=tuple(g["layers"]),
@@ -606,37 +598,22 @@ def make_layout(tp, profile):
     )
 
 
-class HybridProbe:
-    """Issue the two dependent query phases in one RPC on equal-page hybrid layouts."""
-
-    def __init__(self, channel, message_type):
-        self.request_type = message_type("ReplayProbe")
-        self.call = channel.unary_unary(
-            "/pegaflow.ReplayRanks/Probe",
-            request_serializer=self.request_type.SerializeToString,
-            response_deserializer=message_type("ReplayAnswers").FromString,
-        )
-        self.series_type = message_type("ReplayProbes")
-        self.namespaces = NS
-        self.series_call = channel.unary_unary(
-            "/pegaflow.ReplayRanks/ProbeUntilHit",
-            request_serializer=self.series_type.SerializeToString,
-            response_deserializer=message_type("ReplayResults").FromString,
-        )
-
-
 class Rpc:
     """EngineRpcClient as the connector expects it (query/release/refresh)."""
 
-    def __init__(self, cli, refresh=True, probe=None):
-        self.cli = cli
+    def __init__(self, node, refresh=True):
+        self.node = node
+        self.cli = node.cli
         self.refresh = refresh
-        self.probe = probe
+        self.max_selected = 0
         self.lookup_signals = self.refreshes = 0
         self.refresh_sample = []
 
-    def query_object(self, instance, keys, prefix, qid=""):
-        return self.cli.query_object(instance, keys, prefix, qid)
+    def query_object(self, instance, keys, prefix, qid="", *options):
+        query, reply = self.node.query_object(instance, keys, prefix, qid, *options)
+        if not prefix and hasattr(reply, "hit_positions"):
+            self.max_selected = max(self.max_selected, len(reply.hit_positions))
+        return query, reply
 
     def release(self, lease):
         self.cli.release(lease)
@@ -650,37 +627,6 @@ class Rpc:
             self.lookup_signals += 1
         if len(self.refresh_sample) < 3:
             self.refresh_sample.append((len(full), len(ck), keep_step))
-
-
-class Req:
-    """The fields connector_v2 reads off a vLLM request."""
-
-    __slots__ = (
-        "request_id",
-        "num_tokens",
-        "num_prompt_tokens",
-        "block_hashes",
-        "shared_prefix_boundary",
-        "skip_reading_prefix_cache",
-    )
-
-    def __init__(self, rid, num_tokens, hashes):
-        self.request_id = rid
-        self.num_tokens = self.num_prompt_tokens = num_tokens
-        self.block_hashes = hashes
-        self.shared_prefix_boundary = 0
-        self.skip_reading_prefix_cache = False
-
-
-def lookup(conn, req, local, tries=60000):
-    """Consume the ordered probe and its connector-visible prefetch wait."""
-    for poll in range(tries):
-        hit, _ = conn.get_num_new_matched_tokens(req, local)
-        if conn.error is not None:
-            raise RuntimeError("ordered probe failed") from conn.error
-        if hit is not None:
-            return hit, poll != 0
-    raise RuntimeError(f"lookup stayed loading for {req.request_id}")
 
 
 # ------------------------------------------------------------------- driver
@@ -844,9 +790,6 @@ def run(resources):
     owner_index = SharedMemory(create=True, size=4 * ((1 << 20) + 4))
     resources.callback(owner_index.unlink)
     resources.callback(owner_index.close)
-    residency = SharedMemory(create=True, size=owner_index.size)
-    resources.callback(residency.unlink)
-    resources.callback(residency.close)
     # Time-based eviction policies read the dispatch clock shared by the fleet.
     clock_file = resources.enter_context((logs / "trace-clock").open("w+b"))
     clock_file.truncate(8)
@@ -885,19 +828,15 @@ def run(resources):
                 a.pool_shards,
                 a.pool_devices,
                 owner_index,
-                residency,
                 a.blockwise_alloc,
             )
             fleet.wait_ready()
 
     startup = resources.enter_context(ThreadPoolExecutor(max_workers=1))
     servers_ready = startup.submit(start_servers)
-    work = {}
-    with open(a.work) as source:
-        for w in map(json.loads, source):
-            if w.get("page_tokens") != BT:
-                ap.error("input hash page size differs from model layout")
-            work[w["si"]] = w
+    from page_paths import PagePaths
+
+    paths = PagePaths(a.work, BT, os.environ.get("REPLAY_INPUT_CACHE", logs / "inputs"))
     with open(a.log) as drive:
         rows = list(map(json.loads, drive))
     reqs = [r for r in rows if "si" in r]
@@ -926,34 +865,15 @@ def run(resources):
             )
     reqs.sort(key=lambda r: r["t0"])
     fin = json.loads(Path(a.fin).read_text()) if a.fin else {}
-    router = PrefixRouter(a.p, BT)
-    kmemo = {}
-    for r in reqs:
-        kk = (r["si"], r["sid"])
-        if kk in kmemo:
-            continue
-        w = work[r["si"]]
-        base = 0 if w.get("global_page_hashes") else r["si"] << 32
-        kmemo[kk] = {
-            q[2]: (
-                q[3]
-                if w.get("compact") and base == 0
-                else [base + x for x in q[3]]
-                if w.get("compact")
-                else [base + q[3][HB * i + HB - 1] for i in range(len(q[3]) // HB)]
-            )
-            for q in w["reqs"]
-            if q[1] == r["sid"]
-        }
+    route_why = PrefixRouter(a.p, BT).why
 
-    page_keys = []
-    for r in reqs:
-        keys = kmemo[(r["si"], r["sid"])][r["j"]]
-        count = r["prompt"] // BT
-        page_keys.append(keys if len(keys) == count else keys[:count])
-    del kmemo, work
-    keys_of = page_keys.__getitem__
+    def keys_of(n):
+        row = reqs[n]
+        return paths[row["si"], row["sid"], row["j"]][: row["prompt"] // BT]
 
+    # The replay uses one fixed layout on every scheduler tick.
+    for group in native_config.kv_cache_groups:
+        group.unprojected_specs = group.distinct_specs
     full_span = full.group.block_tokens
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
@@ -976,13 +896,7 @@ def run(resources):
     if recorded:
         node_of = [recorded[rid(row)]["p"] for row in reqs]
     elif a.p > 1:
-        inflight = []
-        for at, n in Turns(reqs, a.log).projected_arrivals(reqs):
-            while inflight and inflight[0][0] <= at:
-                router.release(heapq.heappop(inflight)[1])
-            r = reqs[n]
-            node_of[n] = router.pick(keys_of(n), r["prompt"], at)
-            heapq.heappush(inflight, (at + max(0, ends[n] - r["t0"]), node_of[n]))
+        node_of, route_why = projected_routes(reqs, a.log, a.fin, ends, paths, BT, a.p)
 
     route_digest = hashlib.sha256()
     for n, row in enumerate(reqs):
@@ -996,8 +910,8 @@ def run(resources):
 
     servers_ready.result()
     startup.shutdown()
-    if struct.unpack_from("=I", residency.buf)[0] != 0x50464731:
-        raise RuntimeError("MetaServer did not initialize MLA residency")
+    if struct.unpack_from("=I", owner_index.buf)[0] != 0x50464731:
+        raise RuntimeError("MetaServer did not initialize the owner index")
     atomic_store = getattr(ctypes.CDLL("libatomic.so.1"), "__atomic_store_8")
     atomic_store.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
     atomic_store.restype = None
@@ -1036,13 +950,11 @@ def run(resources):
             )
             node.shard = j
             nodes.append(node)
-        rpcs = [Rpc(node.cli, a.policy == "stride", node.probe) for node in nodes]
-        conn = ProScheduler(
-            nodes, rpcs, a.instance, a.alpha, share_cache=fleet.share_cache
-        )
+        rpcs = [Rpc(node, a.policy == "stride") for node in nodes]
+        conn = ProScheduler(nodes, rpcs, a.instance, share_cache=fleet.share_cache)
         server = ShardGroup(nodes) if len(nodes) > 1 else nodes[0]
         replicas.append(
-            Replica(i, a, profile, native_config, conn, server, nodes, copy_rate)
+            Replica(i, a, profile, native_config, conn, server, nodes, ingress)
         )
 
     def take_snapshot(label, timestamp):
@@ -1070,13 +982,22 @@ def run(resources):
 
     def dispatch(at, n):
         heapq.heappush(
-            incoming, (at + reqs[n]["prompt"] * ingress["seconds_per_input_token"], n)
+            incoming,
+            (
+                at
+                + max(
+                    0,
+                    ingress["ingress_intercept_seconds"]
+                    + reqs[n]["prompt"] * ingress["seconds_per_input_token"],
+                ),
+                n,
+            ),
         )
 
     for at, n in turns.initial:
         dispatch(at, n)
     ready = last_progress = time.monotonic()
-    clock = ReplayClock(ready)
+    clock = ReplayClock()
 
     def set_time(value):
         atomic_store(clock_address, round(value * 1e6), 3)
@@ -1086,7 +1007,9 @@ def run(resources):
     while True:
         next_at = min(
             [q[0][0] for q in (incoming, responses) if q]
-            + [r.jobs[0].end for r in replicas if r.jobs],
+            + [r.jobs[0].end for r in replicas if r.jobs]
+            + [r.saves[0][0] for r in replicas if r.saves]
+            + [r.posts[0][0] for r in replicas if r.posts],
             default=float("inf"),
         )
         if next_at == float("inf"):
@@ -1106,13 +1029,20 @@ def run(resources):
             last_progress = time.monotonic()
         active = set()
         for replica in replicas:
+            if replica.saves and replica.saves[0][0] <= now:
+                replica.finish_saves(now)
+                if not replica.jobs:
+                    active.add(replica.index)
+            replica.post_forward(now)
             if not replica.jobs or replica.jobs[0].end > now:
                 continue
             active.add(replica.index)
             for n in replica.complete(now):
                 # Optional trace decode tail follows the modeled prefill completion.
-                end = max(now, reqs[n].get("release", now)) + max(
-                    0.0, reqs[n]["t1"] - ends[n]
+                end = (
+                    max(now, reqs[n].get("release", now))
+                    + (ingress["response_seconds"] if split else 0)
+                    + max(0.0, reqs[n]["t1"] - ends[n])
                 )
                 heapq.heappush(responses, (end, n))
         while responses and responses[0][0] <= now:
@@ -1126,7 +1056,7 @@ def run(resources):
             replicas[node_of[n]].admit(n, at, reqs[n], keys_of(n), status)
             if status:
                 heapq.heappush(responses, (at, n))
-            else:
+            elif not replicas[node_of[n]].jobs:
                 active.add(node_of[n])
         for i in sorted(active):
             replicas[i].schedule(now)
@@ -1148,7 +1078,7 @@ def run(resources):
             endpoint_mismatches=conn.mismatches,
             keep_step=conn.keep_step,
             metadata_probes=conn.metadata_probes,
-            max_checkpoint_query=conn.max_checkpoint_query,
+            max_checkpoint_query=max(rpc.max_selected for rpc in conn.rpcs),
             stale_endpoints=conn.stale_endpoints,
             shard_rejected=[v.rejected for v in r.nodes],
             rank_saves=srv.rank_saves,
@@ -1186,7 +1116,12 @@ def run(resources):
             take_snapshot(str(cut), cut)
         take_snapshot("final", None)
     gauges = [metrics(a.base_port + i + 1000) for i in range(len(fleet.procs))]
-    check_transport(gauges, [node.rejected for r in replicas for node in r.nodes])
+    fetch_pressure = check_transport(
+        gauges,
+        [node.rejected for r in replicas for node in r.nodes],
+        logs,
+        [f"{a.host}:{a.base_port + i}" for i in range(len(gauges))],
+    )
     for gauge, rpc in zip(
         gauges, (rpc for r in replicas for rpc in r.conn.rpcs), strict=True
     ):
@@ -1194,7 +1129,15 @@ def run(resources):
             raise RuntimeError("server and connector disagree on refresh RPC count")
     magic, asked, empty, pruned = struct.unpack_from("=4I", owner_index.buf)
     if magic != 0x50464731:
-        raise RuntimeError("owner index was not used by the replay fleet")
+        raise RuntimeError("invalid owner index header")
+    remote_fetches = sum(
+        v
+        for gauge in gauges
+        for k, v in gauge.items()
+        if k.startswith("pegaflow_rdma_fetch_total_total.")
+    )
+    if remote_fetches and not asked:
+        raise RuntimeError("remote fetches bypassed the replay owner index")
     index_stats = dict(queries=asked, empty_queries=empty, pruned_hashes=pruned)
     if a.write_reference:
         from offline_reference import references
@@ -1228,7 +1171,7 @@ def run(resources):
                 alpha=a.alpha,
                 route="recorded" if recorded else "3p1d-prefix-pages",
                 split=split,
-                route_why=router.why,
+                route_why=route_why,
                 route_sha256=route_digest.hexdigest(),
                 gpu=a.gpu,
                 gpu_prefix_read=not a.disable_gpu_prefix_read,
@@ -1275,6 +1218,8 @@ def run(resources):
                 per_node=stats,
                 saved_total=saved_total,
                 rejected=rejected,
+                fetch_pressure=[c["staging"] for c in fetch_pressure],
+                fetch_disconnected=[c["disconnected"] for c in fetch_pressure],
                 save_rejection_reason="pinned_pool_exhausted",
                 connector=connstats,
                 refreshes=refreshes,

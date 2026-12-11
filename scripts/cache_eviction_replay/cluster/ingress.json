@@ -1,1 +1,16 @@
-{"samples": [[8192, 0.001481473445892334], [16384, 0.002905067056417465], [32768, 0.005904339253902435], [65536, 0.011834479868412018], [131072, 0.023945704102516174], [180224, 0.032149866223335266]], "seconds_per_input_token": 1.7962007733797984e-07, "intercept": 3.903387536350329e-05, "seconds_per_external_page": 0.0004279, "calibration_page_bytes": 21762048}
+{
+  "seconds_per_input_token": 1.5212282354265251e-06,
+  "seconds_per_external_page": 0.0004279,
+  "calibration_page_bytes": 21762048,
+  "ingress_intercept_seconds": -0.009037738023437407,
+  "load_start_seconds": 0.0050685688161309335,
+  "load_seconds_per_byte": 1.647415352716487e-11,
+  "forward_seconds_per_token": 3.52089646804e-05,
+  "save_start_seconds": 0.0005,
+  "save_seconds_per_byte": 1.6666666666666667e-11,
+  "batch_seconds": 0.057928825641634,
+  "attention_seconds_per_pair": 1.29601160626e-11,
+  "response_seconds": 0.00998911096281,
+  "post_lead_limit": 0.185,
+  "post_lead_per_token": 3.3e-05
+}

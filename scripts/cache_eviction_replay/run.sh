@@ -7,8 +7,7 @@ case ${1:-} in
         shift
         output=${1:?specify a result directory}
         shift
-        python3 "$code_dir/cluster/matrix.py" "$output" --window "$window" "$@"
-        exec python3 "$code_dir/cluster/score.py" "$output"
+        exec python3 "$code_dir/cluster/matrix.py" "$output" --window "$window" "$@"
         ;;
     *) echo "Usage: $0 --full|--quick OUTPUT [matrix options]" >&2; exit 2 ;;
 esac

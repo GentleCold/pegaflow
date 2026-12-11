@@ -27,7 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
-    SlidingWindowManager,
+    DFlashSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -97,8 +97,20 @@ def native_groups(profile, target, draft):
     )
     mla = FullAttentionManager.layer_config(mla)
     index = FullAttentionManager.layer_config(index)
-    window = SlidingWindowManager.layer_config(
-        window, sliding_window=draft_cfg["sliding_window"]
+    speculator = DSparkSpeculatorConfig(
+        SimpleNamespace(
+            num_speculative_tokens=profile["num_speculative_tokens"],
+            num_speculative_tokens_per_batch_size=None,
+            prefill_context_kv_only=False,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(**draft)),
+        )
+    )
+    window = DFlashSlidingWindowManager.layer_config(
+        window,
+        sliding_window=draft_cfg["sliding_window"],
+        num_speculative_tokens=profile["num_speculative_tokens"],
+        max_in_flight_steps=2,
+        num_lookahead_tokens=speculator.num_lookahead_tokens,
     )
     layers = {}
     full = set(linear["full_attn_layers"])
@@ -244,7 +256,7 @@ def replay_namespaces(config, profile):
     kinds = {
         FullAttentionManager: sem.FULL,
         MambaManager: sem.CHECKPOINT,
-        SlidingWindowManager: sem.WINDOW,
+        DFlashSlidingWindowManager: sem.WINDOW,
     }
     namespaces = []
     for gid in config.prefix_cacheable_group_ids:
@@ -259,11 +271,13 @@ def replay_namespaces(config, profile):
             raise ValueError(f"Invalid rank split or BLHNC placement for group {gid}")
         roles = _roles(contents.pop(), (0,) * par.world_size)
         layers = tuple(specs)
+        packed_spans = ()
         sizes = {slots[n] for n in layers}
         if len(sizes) == 1:
             page_bytes = sizes.pop()
         else:
             # Same compound-slot representation as the mixed-width V2 worker.
+            packed_spans = tuple(sorted((n, slots[n]) for n in layers))
             page_bytes = sum(slots[n] for n in layers)
             layers = (min(layers),)
         namespaces.append(
@@ -272,8 +286,10 @@ def replay_namespaces(config, profile):
                 kind=kind,
                 block_tokens=span,
                 window_tokens=group.sliding_window_reach,
+                window_at_request_end=group.manager_cls is DFlashSlidingWindowManager,
                 hash_scale=span // config.hash_block_size,
                 layers=layers,
+                packed_spans=packed_spans,
                 page_bytes=page_bytes,
                 num_groups=sum(save for _, save in roles),
                 roles=roles,

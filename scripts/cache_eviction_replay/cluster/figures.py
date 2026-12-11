@@ -32,7 +32,7 @@ SPACE = {
     "extra": ("#7c9db8", "跨副本重复"),
 }
 ARMS = "ABC"
-LABEL = "A  PR #480     B  A + 按缺口回收、按需拉回 KDA / SWA     C  B + 单池留浅、保 tip、软降级（α = 0.15）"
+LABEL = "A  PR #480     B  A + 每批最多 4 GiB、按需拉回 KDA / SWA     C  B + 单池留浅、保 tip、软降级（α = 0.15）"
 MNAME = {"pro": "Kimi-K3.1-Pro + DSpark", "k3": "Kimi-K3"}
 TNAME = {"kimi": "Kimi 含图", "agentx": "AgentX"}
 
@@ -298,11 +298,12 @@ def hour(dest, alignment):
     )
     axis(ax)
     ax.set_ylim(0, 104)
-    ax.set_xlim(-0.55, 2.55)
+    levels = sorted(alignment["cells"], key=float)
+    ax.set_xlim(-0.55, len(levels) - 0.45)
     ax.set_ylabel("外存恢复 token / 全部输入 token", color=INK)
-    ax.set_xticks(range(3), ["24 GB / Pod", "48 GB / Pod", "96 GB / Pod"], size=12)
+    ax.set_xticks(range(len(levels)), [f"{c} GB / Pod" for c in levels], size=12)
     ax.axhline(alignment["ceiling"], color=ORACLE, ls="--", lw=1.2, zorder=2)
-    for i, cap in enumerate((24, 48, 96)):
+    for i, cap in enumerate(levels):
         for j, (arm, col) in enumerate(zip(ARMS, colors)):
             runs = alignment["cells"][str(cap)][arm]
             x = i - 0.21 + j * 0.21

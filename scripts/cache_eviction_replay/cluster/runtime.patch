@@ -1,0 +1,1221 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1902,6 +1902,7 @@
+  "libc",
+  "log",
+  "logforth",
++ "shared_memory",
+ ]
+ 
+ [[package]]
+@@ -2015,6 +2016,7 @@
+  "pegaflow-metaserver",
+  "pegaflow-proto",
+  "prometheus",
++ "prost",
+  "pyo3",
+  "pyo3-build-config",
+  "reqwest 0.13.2",
+--- a/pegaflow-common/Cargo.toml
++++ b/pegaflow-common/Cargo.toml
+@@ -11,3 +11,4 @@
+ logforth.workspace = true
+ colored.workspace = true
+ libc.workspace = true
++shared_memory.workspace = true
+--- a/pegaflow-common/src/lib.rs
++++ b/pegaflow-common/src/lib.rs
+@@ -11,3 +11,5 @@
+     NumaNode, NumaTopology, format_cpu_list, pin_thread_to_numa_node, query_pages_numa,
+     read_cpu_topology_from_sysfs, run_on_numa,
+ };
++
++pub mod replay_index;
+--- /dev/null
++++ b/pegaflow-common/src/replay_index.rs
+@@ -0,0 +1,68 @@
++//! Single-host replay hint. Only zero certifies absence; a collision, stale
++//! node or unregistered session can send an extra query to the real service.
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use shared_memory::{Shmem, ShmemConf};
++
++const HEADER: usize = 4;
++const READY: u32 = 0x50464731;
++
++pub struct ReplayIndex {
++    mapping: Shmem,
++    buckets: usize,
++}
++
++// SAFETY: The mapped words are aligned atomics, the mapping stays owned for
++// the entire access, and no operation changes its size or ownership.
++unsafe impl Send for ReplayIndex {}
++unsafe impl Sync for ReplayIndex {}
++
++impl ReplayIndex {
++    pub fn open(writer: bool) -> Option<Self> {
++        let id = std::env::var_os("PEGAFLOW_REPLAY_OWNER_INDEX")?;
++        let mapping = ShmemConf::new().os_id(id.to_str().expect("shared memory name")).open()
++            .expect("attach replay owner index");
++        let words = mapping.len() / size_of::<AtomicU32>();
++        assert!(words > HEADER && (words - HEADER).is_power_of_two());
++        assert!(mapping.as_ptr().cast::<AtomicU32>().is_aligned());
++        let index = Self { mapping, buckets: words - HEADER };
++        if writer {
++            assert_eq!(index.word(0).swap(READY, Ordering::AcqRel), 0, "index already has a writer");
++        } else {
++            assert_eq!(index.word(0).load(Ordering::Acquire), READY, "MetaServer did not initialize the index");
++        }
++        Some(index)
++    }
++
++    fn word(&self, offset: usize) -> &AtomicU32 {
++        // Header indices are constants, and bucket indices are masked to the
++        // mapping size. Readers and the metadata writer only use atomic ops.
++        unsafe { &*self.mapping.as_ptr().cast::<AtomicU32>().add(offset) }
++    }
++
++    fn bucket(&self, namespace: &str, hash: &[u8]) -> &AtomicU32 {
++        let mut h = DefaultHasher::new();
++        namespace.hash(&mut h);
++        hash.hash(&mut h);
++        self.word(HEADER + (h.finish() as usize & (self.buckets - 1)))
++    }
++
++    pub fn insert(&self, ns: &str, hash: &[u8]) {
++        self.bucket(ns, hash).fetch_add(1, Ordering::AcqRel);
++    }
++
++    pub fn remove(&self, ns: &str, hash: &[u8]) {
++        assert!(self.bucket(ns, hash).fetch_sub(1, Ordering::AcqRel) > 0);
++    }
++
++    pub fn possible(&self, ns: &str, hash: &[u8]) -> bool {
++        self.bucket(ns, hash).load(Ordering::Acquire) != 0
++    }
++
++    pub fn record(&self, asked: usize, forwarded: usize) {
++        self.word(1).fetch_add(1, Ordering::Relaxed);
++        self.word(2).fetch_add(u32::from(forwarded == 0), Ordering::Relaxed);
++        self.word(3).fetch_add((asked - forwarded) as u32, Ordering::Relaxed);
++    }
++}
+--- a/pegaflow-core/src/backing/rdma_fetch.rs
++++ b/pegaflow-core/src/backing/rdma_fetch.rs
+@@ -310,11 +310,38 @@
+         if hashes.is_empty() {
+             return None;
+         }
+-        self.metaserver_client
++        use pegaflow_common::replay_index::ReplayIndex;
++        static INDEX: std::sync::OnceLock<Option<ReplayIndex>> = std::sync::OnceLock::new();
++        let mut positions = Vec::new();
++        let kept;
++        let hashes = if let Some(index) = INDEX.get_or_init(|| ReplayIndex::open(false)) {
++            let filtered = if members {
++                positions.extend((0..hashes.len()).filter(|&i| index.possible(namespace, &hashes[i])));
++                kept = positions.iter().map(|&i| hashes[i].clone()).collect::<Vec<_>>();
++                kept.as_slice()
++            } else {
++                let count = hashes.iter().take_while(|h| index.possible(namespace, h)).count();
++                &hashes[..count]
++            };
++            index.record(hashes.len(), filtered.len());
++            if filtered.is_empty() {
++                return None;
++            }
++            filtered
++        } else {
++            hashes
++        };
++        let mut response = self.metaserver_client
+             .query_plan(namespace, hashes, &self.advertise_addr, members)
+             .await
+             .inspect_err(|e| warn!("MetaServer query failed for remote fetch: {e}"))
+-            .ok()
++            .ok()?;
++        for pos in &mut response.found {
++            if !positions.is_empty() {
++                *pos = u32::try_from(*positions.get(*pos as usize)?).ok()?;
++            }
++        }
++        Some(response)
+     }
+ 
+     fn validate(&self, segments: Vec<FetchSegment>, hash_count: usize) -> Option<FetchPlan> {
+@@ -368,6 +395,17 @@
+         );
+ 
+         fetched
++    }
++
++    pub(crate) async fn connect_peer(&self, peer: &str) -> Result<(), String> {
++        ensure_connected(
++            &self.connect_group,
++            &self.rdma_transport,
++            &self.grpc_channels,
++            peer,
++            &self.advertise_addr,
++        )
++        .await
+     }
+ 
+     /// Fetch `hashes` from `remote_addr`.
+@@ -785,7 +823,12 @@
+             continue;
+         }
+         let numa = NumaNode(slot.numa_node);
+-        if bytes >= PER_SLOT_ALLOC_MIN_BYTES {
++        static DIVISOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++        let divisor = *DIVISOR.get_or_init(|| {
++            std::env::var("PEGAFLOW_REPLAY_BYTE_DIVISOR").ok()
++                .and_then(|v| v.parse().ok()).unwrap_or(1).max(1)
++        });
++        if bytes.saturating_mul(divisor) >= PER_SLOT_ALLOC_MIN_BYTES {
+             groups.push(SlotGroup {
+                 numa,
+                 bytes,
+--- a/pegaflow-core/src/block.rs
++++ b/pegaflow-core/src/block.rs
+@@ -5,7 +5,22 @@
+ use std::fmt;
+ use std::ptr::NonNull;
+ use std::sync::Arc;
+-use std::time::Instant;
++use std::time::{Duration, Instant};
++
++pub(crate) fn cache_clock() -> Instant {
++    use std::fs::File;
++    use std::os::unix::fs::FileExt;
++    use std::sync::OnceLock;
++
++    static CLOCK: OnceLock<Option<(File, Instant)>> = OnceLock::new();
++    let clock = CLOCK.get_or_init(|| std::env::var_os("PEGAFLOW_TRACE_CLOCK").map(|path| {
++        (File::open(path).expect("open replay clock"), Instant::now())
++    }));
++    let Some((clock, origin)) = clock else { return Instant::now() };
++    let mut bytes = [0; 8];
++    clock.read_exact_at(&mut bytes, 0).expect("read replay clock");
++    *origin + Duration::from_micros(u64::from_ne_bytes(bytes))
++}
+ 
+ use crate::pinned_pool::{MappedPinnedPtr, PinnedAllocation};
+ use pegaflow_common::NumaNode;
+@@ -379,14 +394,14 @@
+             remaining: total_slots,
+             total_slots,
+             footprint: 0,
+-            created_at: Instant::now(),
++            created_at: cache_clock(),
+             slot_numas: vec![NumaNode::UNKNOWN; total_slots],
+         }
+     }
+ 
+     /// Returns the age of this inflight block.
+     pub(crate) fn age(&self) -> std::time::Duration {
+-        self.created_at.elapsed()
++        cache_clock().saturating_duration_since(self.created_at)
+     }
+ 
+     /// Returns the number of filled slots.
+--- a/pegaflow-core/src/gpu_worker.rs
++++ b/pegaflow-core/src/gpu_worker.rs
+@@ -270,6 +270,7 @@
+                 .map_err(|e| EngineError::CudaInit(format!("kernel backend init failed: {e}")))?;
+             Ok(Box::new(kernel))
+         }
++        TransferMode::Noop => Ok(Box::new(crate::transfer::NoopBackend)),
+     }
+ }
+ 
+--- a/pegaflow-core/src/lease.rs
++++ b/pegaflow-core/src/lease.rs
+@@ -217,6 +217,10 @@
+         leases.retain(|_, lease| lease.instance_id != instance_id);
+     }
+ 
++    pub(crate) fn replay_has_leases(&self) -> bool {
++        !self.inner.leases.lock().expect("query leases lock poisoned").is_empty()
++    }
++
+     pub(crate) fn sweep_expired(&self) {
+         self.inner.sweep_expired();
+     }
+--- a/pegaflow-core/src/lib.rs
++++ b/pegaflow-core/src/lib.rs
+@@ -153,6 +153,35 @@
+     query_leases: QueryLeaseManager,
+     /// RPC V2 instances: namespaces and registered ranks.
+     objects: objects::ObjectStore,
++    /// Replace every instance's transfer backend with a no-op: allocation,
++    /// sealing and eviction stay real, the bytes are never moved. Set by the
++    /// server's `--noop-copies` flag for replay simulations.
++    noop_copies: std::sync::atomic::AtomicBool,
++}
++
++impl PegaEngine {
++    /// Turn every instance's GPU transfers into no-ops, for replay
++    /// simulations. Must run before the first registration: the backend is
++    /// fixed when each instance's worker pools are spawned.
++    pub fn set_noop_copies(&self) {
++        self.noop_copies
++            .store(true, std::sync::atomic::Ordering::SeqCst);
++    }
++
++    /// Whether copies are disabled for this engine.
++    pub fn noop_copies(&self) -> bool {
++        self.noop_copies.load(std::sync::atomic::Ordering::SeqCst)
++    }
++
++    /// The transfer mode a registration should use, letting `--noop-copies`
++    /// override whatever the client asked for.
++    pub(crate) fn effective_transfer_mode(&self, requested: TransferMode) -> TransferMode {
++        if self.noop_copies() {
++            TransferMode::Noop
++        } else {
++            requested
++        }
++    }
+ }
+ 
+ impl PegaEngine {
+@@ -169,7 +198,9 @@
+         topology.log_summary();
+ 
+         let config = storage_config;
+-        let numa_nodes: Vec<NumaNode> = if config.enable_numa_affinity && topology.is_multi_numa() {
++        let numa_nodes: Vec<NumaNode> = if std::env::var_os("REPLAY_GB300_PAIR_NUMA").is_some() {
++            vec![NumaNode(0), NumaNode(1)]
++        } else if config.enable_numa_affinity && topology.is_multi_numa() {
+             let gpu_numa_nodes = topology.gpu_numa_nodes();
+             if gpu_numa_nodes.is_empty() {
+                 info!(
+@@ -198,6 +229,7 @@
+             topology,
+             query_leases: QueryLeaseManager::default(),
+             objects: objects::ObjectStore::default(),
++            noop_copies: std::sync::atomic::AtomicBool::new(false),
+         })
+     }
+ 
+@@ -246,6 +278,13 @@
+ 
+     /// NUMA affinity of GPU `device_id`; known whenever NUMA-aware allocation is on.
+     fn gpu_numa(&self, device_id: i32) -> Result<NumaNode, EngineError> {
++        if self.noop_copies() && std::env::var_os("REPLAY_GB300_PAIR_NUMA").is_some() {
++            return match device_id {
++                0 | 1 => Ok(NumaNode(0)),
++                2 | 3 => Ok(NumaNode(1)),
++                _ => Err(EngineError::InvalidArgument(format!("unexpected GB300 pod rank {device_id}"))),
++            };
++        }
+         let numa_node = self.topology.numa_for_gpu(device_id);
+         if self.storage.is_numa_enabled() && numa_node.is_unknown() {
+             return Err(EngineError::InvalidArgument(format!(
+@@ -452,6 +491,7 @@
+ 
+         // Register GPU with all layers. The connector picks the backend per
+         // model and sends it with the registration.
++        let transfer_mode = self.effective_transfer_mode(transfer_mode);
+         instance.register_new_gpu(GpuRegistration {
+             device_id,
+             tp_rank,
+@@ -673,6 +713,20 @@
+     /// Release a query lease. Returns false when the lease is unknown or expired.
+     pub fn release_query_lease(&self, lease: &QueryLeaseId) -> bool {
+         self.query_leases.release(lease)
++    }
++
++    pub async fn replay_gc_inflight(&self) -> usize {
++        let age = std::time::Duration::from_secs(300);
++        self.gc_stale_inflight(age, age).await.0
++    }
++
++    pub async fn replay_drained(&self) -> bool {
++        self.flush_saves_and_registrations().await;
++        !self.query_leases.replay_has_leases() && !self.storage.replay_has_work()
++    }
++
++    pub fn replay_snapshot(&self) -> Vec<u8> {
++        self.storage.replay_snapshot()
+     }
+ 
+     /// Evict all resident in-memory cache blocks while preserving backing-store data.
+@@ -1048,6 +1102,17 @@
+         false
+     }
+ 
++    /// Establish the ordinary fetch connection before a no-op replay's first query.
++    pub async fn replay_connect_peer(&self, peer: &str) -> Result<(), String> {
++        if !self.noop_copies() {
++            return Err("replay connections require noop copies".into());
++        }
++        #[cfg(feature = "rdma")]
++        return self.storage.connect_peer(peer).await;
++        #[cfg(not(feature = "rdma"))]
++        Err(format!("cannot connect to {peer}: RDMA is disabled"))
++    }
++
+     /// Perform server-side RDMA handshake with connection reuse.
+     ///
+     /// If `client_handshake_bytes` is empty, the client believes it is already
+--- a/pegaflow-core/src/objects.rs
++++ b/pegaflow-core/src/objects.rs
+@@ -292,5 +292,6 @@
+ /// queued copy drop them.
+ struct Regions {
+-    ctx: Arc<CudaContext>,
++    /// A replay registers sizes only and owns no CUDA IPC handles.
++    ctx: Option<Arc<CudaContext>>,
+     list: Vec<(sys::CUdeviceptr, u64)>,
+ }
+@@ -298,5 +299,6 @@
+ impl Drop for Regions {
+     fn drop(&mut self) {
+-        if let Err(e) = self.ctx.bind_to_thread() {
++        let Some(ctx) = &self.ctx else { return };
++        if let Err(e) = ctx.bind_to_thread() {
+             warn!(
+                 "objects: leaking {} IPC regions, cannot bind context: {e:?}",
+@@ -373,5 +375,5 @@
+ /// theirs on the RPC path.
+ fn copy_worker(
+-    lane: Lane,
++    lane: Option<Lane>,
+     device_id: i32,
+     dir: Direction,
+@@ -380,5 +382,17 @@
+     while let Some(job) = jobs.blocking_recv() {
+         let start = Instant::now();
+-        let result = lane.transfer(&job.copies, dir);
++        let result = lane
++            .as_ref()
++            .map_or(Ok(()), |lane| lane.transfer(&job.copies, dir));
++        // Real TP workers reserve pinned memory before the copy finishes. Keep
++        // these allocations live across the modeled GB300 transfer even if
++        // the replay uses synthetic payloads and a no-op CUDA lane.
++        if lane.is_none() && dir == Direction::Save
++            && let Some(rate) = std::env::var("REPLAY_D2H_BYTES_PER_SECOND").ok()
++                .and_then(|s| s.parse::<f64>().ok())
++        {
++            let seconds = job.bytes as f64 * 512.0 / rate;
++            std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
++        }
+         let elapsed = start.elapsed();
+         if dir == Direction::Load {
+@@ -578,4 +592,11 @@
+ 
+ impl PegaEngine {
++    pub fn replay_local_members(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, EngineError> {
++        if !self.noop_copies() {
++            return Err(EngineError::InvalidArgument("requires noop replay".into()));
++        }
++        Ok(self.storage.replay_local_members(&keys.iter().map(ObjectKey::block_key).collect::<Vec<_>>()))
++    }
++
+     /// Register device `device_id` of `instance_id` with its `roles` and
+     /// `regions` (IPC handle, size). A device registers once until its
+@@ -619,11 +640,23 @@
+             .map_err(|_| EngineError::InvalidArgument(format!("device_id {device_id}")))?;
+         let numa = self.gpu_numa(device_id)?;
+-        let ctx = CudaContext::new(ordinal).map_err(cuda)?;
+-        ctx.bind_to_thread().map_err(cuda)?;
++        let ctx = if self.noop_copies() {
++            None
++        } else {
++            let ctx = CudaContext::new(ordinal).map_err(cuda)?;
++            ctx.bind_to_thread().map_err(cuda)?;
++            Some(ctx)
++        };
++        let transfer_mode = self.effective_transfer_mode(transfer_mode);
+         let mut opened = Regions {
+-            ctx: Arc::clone(&ctx),
++            ctx: ctx.clone(),
+             list: Vec::with_capacity(regions.len()),
+         };
+         for (i, (handle, size)) in regions.iter().enumerate() {
++            if ctx.is_none() {
++                // Replay simulation: the declared size drives capacity and
++                // span validation; nothing is ever read or written.
++                opened.list.push((0, *size));
++                continue;
++            }
+             let ptr =
+                 open_ipc(handle).map_err(|e| EngineError::CudaInit(format!("region {i}: {e}")))?;
+@@ -639,9 +672,13 @@
+         let spawn = |dir: Direction, name: &str| {
+             let (tx, rx) = mpsc::unbounded_channel();
+-            let ctx = Arc::clone(&ctx);
++            let ctx = ctx.clone();
+             let ready = spawn_pinned_worker(
+                 format!("gpu{device_id}-obj{name}"),
+                 numa,
+-                move || Lane::new(&ctx, transfer_mode),
++                move || {
++                    ctx.as_ref()
++                        .map(|ctx| Lane::new(ctx, transfer_mode))
++                        .transpose()
++                },
+                 move |lane| copy_worker(lane, device_id, dir, rx),
+             )?;
+@@ -937,5 +974,7 @@
+                         }
+                     }
+-                    slots.insert((i, *layer), (base, Arc::as_ptr(&alloc) as usize));
++                    if !self.noop_copies() {
++                        slots.insert((i, *layer), (base, Arc::as_ptr(&alloc) as usize));
++                    }
+                     let shape = &shapes[i];
+                     let saved = batches
+@@ -965,7 +1004,9 @@
+         for &i in &todo {
+             let w = &writes[i];
+-            for p in &placed[i] {
+-                let (base, alloc) = slots[&(i, p.layer)];
+-                copies.push(device.copy(w.region, p, base, alloc));
++            if !self.noop_copies() {
++                for p in &placed[i] {
++                    let (base, alloc) = slots[&(i, p.layer)];
++                    copies.push(device.copy(w.region, p, base, alloc));
++                }
+             }
+             bytes += shapes[i].object_bytes();
+@@ -1056,7 +1097,9 @@
+                 .read_slots(role.group, block)
+                 .map_err(|e| EngineError::InvalidArgument(format!("object {:?}: {e}", s.key)))?;
+-            for p in list {
+-                let (base, alloc) = slots[p.layer];
+-                copies.push(device.copy(s.region, p, base, alloc));
++            if !self.noop_copies() {
++                for p in list {
++                    let (base, alloc) = slots[p.layer];
++                    copies.push(device.copy(s.region, p, base, alloc));
++                }
+             }
+             bytes += role.shape.object_bytes();
+@@ -1114,4 +1157,105 @@
+     }
+     Ok(base + size as u64 - ptr)
++}
++
++impl PegaEngine {
++    /// Expand one simulator message into the same rank-local object operations.
++    pub async fn replay_rank_batch(
++        self: &Arc<Self>,
++        instance: String,
++        expected_ranks: u32,
++        keys: Vec<ObjectKey>,
++        leases: Option<Vec<QueryLeaseId>>,
++    ) -> Result<Vec<u64>, EngineError> {
++        if !self.noop_copies() {
++            return Err(EngineError::InvalidArgument(
++                "rank replay requires noop copies".into(),
++            ));
++        }
++        let devices = {
++            let instances = self.objects.instances.lock();
++            let inst = instances
++                .get(&instance)
++                .ok_or_else(|| EngineError::InstanceMissing(instance.clone()))?;
++            if expected_ranks == 0 || inst.devices.len() != expected_ranks as usize {
++                return Err(EngineError::InvalidArgument(
++                    "incomplete replay rank registration".into(),
++                ));
++            }
++            (0..expected_ranks as i32)
++                .map(|rank| {
++                    inst.devices.get(&rank).cloned().ok_or_else(|| {
++                        EngineError::InvalidArgument(format!("missing replay rank {rank}"))
++                    })
++                })
++                .collect::<Result<Vec<_>, _>>()?
++        };
++        let keys = Arc::new(keys);
++        let mut tasks = tokio::task::JoinSet::new();
++        for (rank, device) in devices.into_iter().enumerate() {
++            let (engine, instance, keys, leases) = (
++                Arc::clone(self),
++                instance.clone(),
++                Arc::clone(&keys),
++                leases.clone(),
++            );
++            tasks.spawn(async move {
++                let mut objects = Vec::with_capacity(keys.len());
++                for &key in keys.iter() {
++                    let role = device.role(&key.namespace)?;
++                    if leases.is_none() && !role.save {
++                        continue;
++                    }
++                    let len = role.shape.slice_bytes;
++                    let spans = (0..role.shape.layers)
++                        .map(|layer| Span {
++                            offset: layer as u64 * len,
++                            len,
++                        })
++                        .collect();
++                    objects.push(ObjectSpans {
++                        key,
++                        region: 0,
++                        spans,
++                    });
++                }
++                if let Some(leases) = leases {
++                    let (done, reply) = oneshot::channel();
++                    engine.submit_object_loads(
++                        &instance,
++                        rank as i32,
++                        &objects,
++                        &leases,
++                        LoadCompletion::Channel(done),
++                    )?;
++                    reply
++                        .await
++                        .map_err(|_| EngineError::Storage("replay load worker stopped".into()))??;
++                } else if !objects.is_empty() {
++                    engine
++                        .save_objects(&instance, rank as i32, &objects)
++                        .await?;
++                }
++                Ok::<_, EngineError>((rank, objects.len() as u64))
++            });
++        }
++        let mut counts = vec![0; expected_ranks as usize];
++        let mut error = None;
++        while let Some(task) = tasks.join_next().await {
++            match task
++                .map_err(|e| EngineError::Storage(e.to_string()))
++                .and_then(|v| v)
++            {
++                Ok((rank, count)) => counts[rank] = count,
++                Err(e) => {
++                    error.get_or_insert(e);
++                }
++            }
++        }
++        match error {
++            Some(e) => Err(e),
++            None => Ok(counts),
++        }
++    }
+ }
+ 
+--- a/pegaflow-core/src/pinned_pool.rs
++++ b/pegaflow-core/src/pinned_pool.rs
+@@ -140,7 +140,7 @@
+     /// Upper bound for simultaneous allocations in the pinned pool.
+     const MAX_ALLOCS: u32 = 4_000_000;
+     /// Alignment for unit size (512 bytes for Direct I/O compatibility)
+-    const UNIT_ALIGNMENT: u64 = 512;
++    const UNIT_ALIGNMENT: u64 = 1; // Replay binary: one physical byte represents 512 logical bytes.
+ 
+     /// Calculate unit size that fits pool_size into u32 range
+     fn compute_unit_size(pool_size: u64, hint: Option<NonZeroU64>) -> u64 {
+--- a/pegaflow-core/src/storage/mod.rs
++++ b/pegaflow-core/src/storage/mod.rs
+@@ -127,6 +127,24 @@
+ }
+ 
+ impl StorageEngine {
++    pub(crate) fn replay_has_work(&self) -> bool {
++        self.prefetch.replay_has_queries()
++            || self.transfer_lock.active_session_count() != 0
++            || self.metaserver_client.as_ref().is_some_and(|client| client.is_backup_target())
++    }
++
++    pub(crate) fn replay_snapshot(&self) -> Vec<u8> {
++        self.read_cache.replay_snapshot()
++    }
++
++    pub(crate) fn replay_local_members(&self, keys: &[BlockKey]) -> Vec<bool> {
++        self.read_cache.contains_keys(keys)
++    }
++
++    pub(crate) async fn connect_peer(&self, peer: &str) -> Result<(), String> {
++        self.prefetch.connect_peer(peer).await
++    }
++
+     pub(crate) fn new_with_config(
+         capacity_bytes: usize,
+         use_hugepages: bool,
+--- a/pegaflow-core/src/storage/prefetch.rs
++++ b/pegaflow-core/src/storage/prefetch.rs
+@@ -252,6 +252,17 @@
+ }
+ 
+ impl PrefetchScheduler {
++    pub(super) fn replay_has_queries(&self) -> bool {
++        let pending = self.state.lock();
++        pending.active.values().any(|entry| !entry.handle.is_finished())
++            || pending.members.values().any(|entry| !entry.handle.is_finished())
++    }
++
++    pub(super) async fn connect_peer(&self, peer: &str) -> Result<(), String> {
++        let fetch = self.rdma_fetch.as_ref().ok_or("RDMA fetch not configured")?;
++        fetch.0.connect_peer(peer).await
++    }
++
+     pub(super) fn new(
+         ssd_store: Option<Arc<SsdBackingStore>>,
+         rdma_fetch: Option<RdmaFetch>,
+@@ -318,7 +329,7 @@
+             id.to_string(),
+             MembersEntry {
+                 handle,
+-                started_at: Instant::now(),
++                started_at: crate::block::cache_clock(),
+             },
+         );
+         true
+@@ -344,7 +355,7 @@
+             self.state
+                 .lock()
+                 .failed_remote
+-                .insert(id.to_string(), Instant::now());
++                .insert(id.to_string(), crate::block::cache_clock());
+             info!(
+                 "RDMA membership fetch returned fewer blocks than expected: id={id} returned={} expected={}",
+                 result.rdma.len(),
+@@ -433,7 +444,7 @@
+             self.state
+                 .lock()
+                 .failed_remote
+-                .insert(req_id.to_string(), Instant::now());
++                .insert(req_id.to_string(), crate::block::cache_clock());
+             info!(
+                 "RDMA prefetch returned fewer blocks than expected: req_id={} returned={} expected={}",
+                 req_id,
+@@ -587,7 +598,7 @@
+             start.req_id.to_string(),
+             PrefetchEntry {
+                 handle,
+-                started_at: Instant::now(),
++                started_at: crate::block::cache_clock(),
+             },
+         );
+         true
+@@ -603,21 +614,22 @@
+         failed_remote_max_age: std::time::Duration,
+     ) -> (usize, usize) {
+         let mut state = self.state.lock();
++        let now = crate::block::cache_clock();
+         let active_before = state.active.len();
+         state
+             .active
+-            .retain(|_, entry| entry.started_at.elapsed() < active_max_age);
++            .retain(|_, entry| now.saturating_duration_since(entry.started_at) < active_max_age);
+         let members_before = state.members.len();
+         state
+             .members
+-            .retain(|_, entry| entry.started_at.elapsed() < active_max_age);
++            .retain(|_, entry| now.saturating_duration_since(entry.started_at) < active_max_age);
+         let active_removed =
+             active_before - state.active.len() + members_before - state.members.len();
+ 
+         let failed_before = state.failed_remote.len();
+         state
+             .failed_remote
+-            .retain(|_, ts| ts.elapsed() < failed_remote_max_age);
++            .retain(|_, ts| now.saturating_duration_since(*ts) < failed_remote_max_age);
+         (active_removed, failed_before - state.failed_remote.len())
+     }
+ }
+--- a/pegaflow-core/src/storage/read_cache.rs
++++ b/pegaflow-core/src/storage/read_cache.rs
+@@ -87,6 +87,28 @@
+ }
+ 
+ impl ReadCache {
++    pub(super) fn replay_snapshot(&self) -> Vec<u8> {
++        let inner = self.inner.lock();
++        let mut out = Vec::with_capacity(16 + 9 * (inner.retained.len() + inner.reclaimable.len()));
++        out.extend_from_slice(&(inner.class_bytes.retained + inner.class_bytes.reclaimable).to_le_bytes());
++        out.extend_from_slice(&((inner.retained.len() + inner.reclaimable.len()) as u64).to_le_bytes());
++        for (key, _) in inner.retained.iter().chain(inner.reclaimable.iter()) {
++            let group = match key.namespace.get(..2) {
++                Some("40") => 0,
++                Some("41") => 1,
++                Some("42") => 2,
++                Some("43") => 3,
++                Some("44") => 4,
++                _ => panic!("unexpected replay namespace"),
++            };
++            assert_eq!(key.hash.len(), 32);
++            assert!(key.hash[8..].iter().all(|b| *b == 0));
++            out.push(group);
++            out.extend_from_slice(&key.hash[..8]);
++        }
++        out
++    }
++
+     pub(crate) fn new(
+         capacity_bytes: usize,
+         enable_lfu_admission: bool,
+--- a/pegaflow-core/src/storage/transfer_lock.rs
++++ b/pegaflow-core/src/storage/transfer_lock.rs
+@@ -139,8 +139,7 @@
+     }
+ 
+     /// Number of active transfer sessions.
+-    #[cfg(test)]
+-    fn active_session_count(&self) -> usize {
++    pub(super) fn active_session_count(&self) -> usize {
+         self.inner.lock().len()
+     }
+ 
+--- a/pegaflow-core/src/transfer/mod.rs
++++ b/pegaflow-core/src/transfer/mod.rs
+@@ -73,4 +73,27 @@
+     /// memory directly. Wins when the batch is so fragmented that per-call
+     /// launch latency on the direct path dominates.
+     Kernel,
++    /// Bookkeeping only: enqueues nothing. Selected by the server's
++    /// `--noop-copies` flag for replay simulations, where capacity,
++    /// allocation and eviction must be real but the bytes are not.
++    Noop,
+ }
++
++/// A backend that moves nothing. Capacity accounting, block sealing and
++/// eviction still run, so a replay sees the real allocator's decisions
++/// without paying for the copies.
++pub struct NoopBackend;
++
++impl TransferBackend for NoopBackend {
++    fn h2d(&self, _copies: &[CopyDesc], _stream: &Arc<CudaStream>) -> Result<(), String> {
++        Ok(())
++    }
++
++    fn d2h(&self, _copies: &[CopyDesc], _stream: &Arc<CudaStream>) -> Result<(), String> {
++        Ok(())
++    }
++
++    fn name(&self) -> &'static str {
++        "noop"
++    }
++}
+--- a/pegaflow-metaserver/src/store.rs
++++ b/pegaflow-metaserver/src/store.rs
+@@ -166,6 +166,7 @@
+     reconcile_needed: AtomicBool,
+     /// Incremental stored-owner redundancy counters read by metric callbacks.
+     redundancy: RedundancyCounters,
++    replay_index: Option<pegaflow_common::replay_index::ReplayIndex>,
+ }
+ 
+ impl BlockHashStore {
+@@ -180,6 +181,7 @@
+             config,
+             reconcile_needed: AtomicBool::new(false),
+             redundancy: RedundancyCounters::default(),
++            replay_index: pegaflow_common::replay_index::ReplayIndex::open(true),
+         }
+     }
+ 
+@@ -332,6 +334,9 @@
+             }
+             let mut owners = entry.or_default();
+             let before = owners.len();
++            if before == 0 && let Some(index) = &self.replay_index {
++                index.insert(namespace, hash);
++            }
+             let previous = owners.insert(
+                 Arc::clone(&node),
+                 OwnerRecord {
+@@ -381,6 +386,9 @@
+                 }
+                 self.redundancy.adjust(before as u64, owners.len() as u64);
+                 if owners.is_empty() {
++                    if before != 0 && let Some(index) = &self.replay_index {
++                        index.remove(namespace, hash);
++                    }
+                     entry.remove();
+                 }
+             }
+@@ -522,9 +530,12 @@
+     /// Owner changes and accounting share the block shard's write guard.
+     fn retain_owners(&self, mut keep: impl FnMut(&Arc<str>, &OwnerRecord) -> bool) -> SweepStats {
+         let mut stats = SweepStats::default();
+-        self.blocks.retain(|_, owners| {
++        self.blocks.retain(|key, owners| {
+             let before = owners.len();
+             owners.retain(|node, owner| keep(node, owner));
++            if before != 0 && owners.is_empty() && let Some(index) = &self.replay_index {
++                index.remove(&key.namespace, &key.hash);
++            }
+             self.redundancy.adjust(before as u64, owners.len() as u64);
+             stats.removed_owners += before - owners.len();
+             if owners.is_empty() {
+--- a/pegaflow-proto/proto/engine.proto
++++ b/pegaflow-proto/proto/engine.proto
+@@ -533,3 +533,28 @@
+   rpc QueryPrefixBlocks(QueryPrefixBlocksRequest) returns (QueryPrefixBlocksResponse);
+   rpc PullBackupPlan(PullBackupPlanRequest) returns (PullBackupPlanResponse);
+ }
++
++message ReplayRankBatch {
++  string instance_id = 1;
++  repeated ObjectKey keys = 2;
++  repeated bytes leases = 3;
++  uint32 ranks = 4;
++}
++
++message ReplayRankCounts { repeated uint64 objects = 1; }
++
++message ReplayPeer { string address = 1; }
++message ReplayConnected {}
++
++message ReplayLocalMembers { repeated bool present = 1; }
++
++message ReplayRankWrites { repeated uint32 devices = 1; repeated ObjectSpans writes = 2; }
++message ReplaySaves { string instance_id = 1; repeated ReplayRankWrites groups = 2; }
++message ReplaySaved { repeated ResponseStatus statuses = 1; }
++
++service ReplayRanks {
++  rpc SaveGroup(ReplaySaves) returns (ReplaySaved);
++  rpc LocalMembers(ReplayRankBatch) returns (ReplayLocalMembers);
++  rpc ConnectPeer(ReplayPeer) returns (ReplayConnected);
++  rpc Load(ReplayRankBatch) returns (ReplayRankCounts);
++}
+--- a/pegaflow-server/Cargo.toml
++++ b/pegaflow-server/Cargo.toml
+@@ -29,6 +29,7 @@
+ pyo3 = { workspace = true, features = ["auto-initialize"] }
+ cudarc.workspace = true
+ tonic.workspace = true
++prost.workspace = true
+ tokio.workspace = true
+ clap.workspace = true
+ log.workspace = true
+--- a/pegaflow-server/src/http_server.rs
++++ b/pegaflow-server/src/http_server.rs
+@@ -17,6 +17,18 @@
+     engine: Arc<PegaEngine>,
+     registry: RegistryHandle,
+     prometheus_registry: Option<Registry>,
++}
++
++async fn replay_gc(State(state): State<AppState>) -> Json<usize> {
++    Json(state.engine.replay_gc_inflight().await)
++}
++
++async fn replay_drained(State(state): State<AppState>) -> Json<bool> {
++    Json(state.engine.replay_drained().await)
++}
++
++async fn replay_snapshot(State(state): State<AppState>) -> Vec<u8> {
++    state.engine.replay_snapshot()
+ }
+ 
+ async fn health_handler() -> &'static str {
+@@ -177,6 +189,9 @@
+     };
+ 
+     let mut app = Router::new()
++        .route("/replay/resident", get(replay_snapshot))
++        .route("/replay/drained", get(replay_drained))
++        .route("/replay/gc", post(replay_gc))
+         .route("/health", get(health_handler))
+         .route("/instances", get(list_instances_handler))
+         .route("/instances/cleanup", post(cleanup_handler))
+--- a/pegaflow-server/src/lib.rs
++++ b/pegaflow-server/src/lib.rs
+@@ -154,2 +154,8 @@
+     pub blockwise_alloc: bool,
++
++    /// Replay simulation mode: capacity accounting, sealing and eviction stay
++    /// real, but every H2D/D2H copy is a no-op. Registration may declare
++    /// regions by size without IPC handles. Not for serving inference.
++    #[arg(long, default_value_t = false)]
++    pub noop_copies: bool,
+ 
+@@ -476,14 +482,6 @@
+ 
+-/// Main entry point for pegaflow-server
+-pub fn run() -> Result<(), Box<dyn Error>> {
+-    let cli = Cli::parse();
+-    pegaflow_common::logging::init_stdout_colored(&cli.log_level);
+-    info!("Starting pega-engine-server v{}", env!("CARGO_PKG_VERSION"));
+-    trace::init();
+-    pegaflow_core::set_trace_sample_rate(cli.trace_sample_rate);
+-
+-    // Initialize CUDA in the main thread before starting Tokio runtime
+-    init_cuda_driver()?;
+-    check_cuda_version::preflight()?;
+-
++fn init_tensor_registry(cli: &Cli) -> Result<CudaTensorRegistry, Box<dyn Error>> {
++    if cli.noop_copies {
++        return Ok(CudaTensorRegistry::empty());
++    }
+     // Determine which devices to initialize
+@@ -514,6 +512,21 @@
+ 
+-    let registry = CudaTensorRegistry::new().map_err(|err| {
++    Ok(CudaTensorRegistry::new().map_err(|err| {
+         let msg = format_py_err(err);
+         std::io::Error::other(format!("failed to initialize torch CUDA context: {msg}"))
+-    })?;
++    })?)
++}
++
++/// Main entry point for pegaflow-server
++pub fn run() -> Result<(), Box<dyn Error>> {
++    let cli = Cli::parse();
++    pegaflow_common::logging::init_stdout_colored(&cli.log_level);
++    info!("Starting pega-engine-server v{}", env!("CARGO_PKG_VERSION"));
++    trace::init();
++    pegaflow_core::set_trace_sample_rate(cli.trace_sample_rate);
++
++    // Initialize CUDA in the main thread before starting Tokio runtime
++    init_cuda_driver()?;
++    check_cuda_version::preflight()?;
++
++    let registry = init_tensor_registry(&cli)?;
+     // Confine the registry to its own thread: GIL + CUDA work now happens off
+@@ -649,2 +662,8 @@
+         )?);
++        if cli.noop_copies {
++            engine.set_noop_copies();
++            log::warn!(
++                "Replay simulation mode: all H2D/D2H copies are no-ops; do not serve inference from this server"
++            );
++        }
+ 
+@@ -656,2 +675,56 @@
+         );
++        if cli.noop_copies && std::env::var_os("PEGAFLOW_REPLAY_CONTROL").is_some() {
++            use std::os::fd::AsFd;
++            use std::os::unix::net::UnixStream;
++            use tokio::io::{AsyncReadExt, AsyncWriteExt};
++            let socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
++            socket.set_nonblocking(true)?;
++            let mut control = tokio::net::UnixStream::from_std(socket)?;
++            use prost::Message;
++            use pegaflow_proto::proto::engine::{ReplayRankBatch, ReplaySaves, replay_ranks_server::ReplayRanks};
++            let service = service.clone();
++            let engine = Arc::clone(&engine);
++            tokio::spawn(async move {
++                while let Ok(op) = control.read_u8().await {
++                    let reply = match op {
++                        b'G' => engine.replay_gc_inflight().await as u64,
++                        b'D' => u64::from(engine.replay_drained().await),
++                        b'S' | b'L' | b'P' | b'Q' => {
++                            let Ok(len) = control.read_u32_le().await else { break };
++                            if len > 64 << 20 { break; }
++                            let mut body = vec![0; len as usize];
++                            if control.read_exact(&mut body).await.is_err() { break; }
++                            let response = match op {
++                                b'Q' => match pegaflow_proto::proto::engine::QueryObjectRequest::decode(&*body) {
++                                    Ok(req) => pegaflow_proto::proto::engine::engine_server::Engine::query_object(&service, tonic::Request::new(req)).await.map(|r| r.into_inner().encode_to_vec()),
++                                    Err(e) => Err(tonic::Status::invalid_argument(e.to_string())),
++                                },
++                                b'S' => match ReplaySaves::decode(&*body) {
++                                    Ok(req) => service.save_group(tonic::Request::new(req)).await.map(|r| r.into_inner().encode_to_vec()),
++                                    Err(e) => Err(tonic::Status::invalid_argument(e.to_string())),
++                                },
++                                _ => match ReplayRankBatch::decode(&*body) {
++                                    Ok(req) if op == b'L' => ReplayRanks::load(&service,tonic::Request::new(req)).await.map(|r| r.into_inner().encode_to_vec()),
++                                    Ok(req) => service.local_members(tonic::Request::new(req)).await.map(|r| r.into_inner().encode_to_vec()),
++                                    Err(e) => Err(tonic::Status::invalid_argument(e.to_string())),
++                                },
++                            };
++                            let (status, payload) = match response {
++                                Ok(bytes) => (0u8, bytes),
++                                Err(e) => (1, e.to_string().into_bytes()),
++                            };
++                            let mut frame = Vec::with_capacity(5 + payload.len());
++                            frame.push(status);
++                            frame.extend((payload.len() as u32).to_le_bytes());
++                            frame.extend(payload);
++                            if control.write_all(&frame).await.is_err() { break; }
++                            continue;
++                        }
++                        _ => break,
++                    };
++                    if control.write_u64_le(reply).await.is_err() { break; }
++                }
++            });
++        }
++
+ 
+@@ -671,2 +744,6 @@
+                         _ = interval.tick() => {
++                            if std::env::var_os("PEGAFLOW_TRACE_CLOCK").is_some() {
++                                engine.gc_expired_transfer_locks();
++                                continue;
++                            }
+                             let (cleaned, failed) = engine
+@@ -725,2 +802,5 @@
+ 
++        let replay = cli.noop_copies.then(|| {
++            crate::proto::engine::replay_ranks_server::ReplayRanksServer::new(service.clone())
++        });
+         let grpc_service = EngineServer::new(service)
+@@ -732,2 +812,3 @@
+             .http2_keepalive_timeout(Some(GRPC_SERVER_HTTP2_KEEPALIVE_TIMEOUT))
++            .add_optional_service(replay)
+             .add_service(grpc_service)
+--- a/pegaflow-server/src/service.rs
++++ b/pegaflow-server/src/service.rs
+@@ -37,6 +37,35 @@
+ }
+ 
+ impl GrpcEngineService {
++    async fn replay_ranks(
++        &self,
++        batch: ReplayRankBatch,
++        load: bool,
++    ) -> Result<Response<ReplayRankCounts>, Status> {
++        let keys = batch
++            .keys
++            .into_iter()
++            .map(|k| Self::object_key(Some(k)))
++            .collect::<Result<_, _>>()?;
++        let leases = if load {
++            Some(
++                batch
++                    .leases
++                    .iter()
++                    .map(|l| QueryLeaseId::from_bytes(l).map_err(Status::invalid_argument))
++                    .collect::<Result<Vec<_>, _>>()?,
++            )
++        } else {
++            None
++        };
++        let objects = self
++            .engine
++            .replay_rank_batch(batch.instance_id, batch.ranks, keys, leases)
++            .await
++            .map_err(Self::map_engine_error)?;
++        Ok(Response::new(ReplayRankCounts { objects }))
++    }
++
+     pub fn new(
+         engine: Arc<PegaEngine>,
+         registry: RegistryHandle,
+@@ -1498,3 +1527,71 @@
+         assert!(err.message().contains("device_id"));
+     }
+ }
++
++use crate::proto::engine::{replay_ranks_server::ReplayRanks,ReplayRankBatch,ReplayRankCounts};
++#[tonic::async_trait]
++impl ReplayRanks for GrpcEngineService {
++    async fn save_group(
++        &self, request: Request<crate::proto::engine::ReplaySaves>,
++    ) -> Result<Response<crate::proto::engine::ReplaySaved>, Status> {
++        if !self.engine.noop_copies() {
++            return Err(Status::failed_precondition("replay requires synthetic spans"));
++        }
++        let request = request.into_inner();
++        let mut pending = tokio::task::JoinSet::new();
++        let mut count = 0usize;
++        for group in request.groups {
++            let writes = Arc::new(Self::object_spans(group.writes)?);
++            for device_id in group.devices {
++                let engine = Arc::clone(&self.engine);
++                let writes = Arc::clone(&writes);
++                let instance = request.instance_id.clone();
++                let index = count;
++                count += 1;
++                pending.spawn(async move {
++                    let start = Instant::now();
++                    let rank = i32::try_from(device_id)
++                        .map_err(|_| Status::invalid_argument("invalid replay device"))?;
++                    let status = engine.save_objects(&instance, rank, &writes)
++                        .await.map_err(Self::map_engine_error);
++                    Self::log_v2("save_objects", &status, start, &instance);
++                    Ok::<_, Status>((index, Self::v2_status(&status)))
++                });
++            }
++        }
++        let mut statuses = vec![ResponseStatus::default(); count];
++        while let Some(rank) = pending.join_next().await {
++            let (index, status) = rank.map_err(|e| Status::internal(e.to_string()))??;
++            statuses[index] = status;
++        }
++        Ok(Response::new(crate::proto::engine::ReplaySaved { statuses }))
++    }
++
++    async fn local_members(
++        &self, request: Request<ReplayRankBatch>,
++    ) -> Result<Response<crate::proto::engine::ReplayLocalMembers>, Status> {
++        let keys = request.into_inner().keys.into_iter()
++            .map(|key| Self::object_key(Some(key))).collect::<Result<Vec<_>, _>>()?;
++        let present = self.engine.replay_local_members(&keys).map_err(Self::map_engine_error)?;
++        Ok(Response::new(crate::proto::engine::ReplayLocalMembers { present }))
++    }
++
++    async fn connect_peer(
++        &self,
++        request: Request<crate::proto::engine::ReplayPeer>,
++    ) -> Result<Response<crate::proto::engine::ReplayConnected>, Status> {
++        self.engine
++            .replay_connect_peer(&request.into_inner().address)
++            .await
++            .map_err(Status::internal)?;
++        Ok(Response::new(crate::proto::engine::ReplayConnected {}))
++    }
++
++    async fn load(
++        &self,
++        request: Request<ReplayRankBatch>,
++    ) -> Result<Response<ReplayRankCounts>, Status> {
++        self.replay_ranks(request.into_inner(), true).await
++    }
++
++}
+--- a/pegaflow-transfer/src/rc_backend/session.rs
++++ b/pegaflow-transfer/src/rc_backend/session.rs
+@@ -227,9 +227,9 @@
+                         // The session died between enqueue and execution: fail
+                         // accepted commands explicitly instead of dropping
+                         // them as a generic channel-closed error.
+-                        Self::reply_session_invalidated(command);
++                        Self::reply_session_invalidated(command, qpn);
+                         while let Ok(queued) = cmd_rx.try_recv() {
+-                            Self::reply_session_invalidated(queued);
++                            Self::reply_session_invalidated(queued, qpn);
+                         }
+                         break;
+                     };
+@@ -248,15 +248,16 @@
+         Ok(())
+     }
+ 
+-    fn reply_session_invalidated(command: SessionCommand) {
++    fn reply_session_invalidated(command: SessionCommand, qpn: u32) {
+         let SessionCommand::Transfer { done_tx, .. } = command;
+         let _ = done_tx.send(Err(TransferError::Backend(
+-            "session invalidated before batch execution".to_string(),
++            format!("session invalidated before batch execution: local_qpn={qpn}"),
+         )));
+     }
+ 
+     fn post_rdma_wr_chain(
+         qp: &mut GenericQueuePair,
++        qpn: u32,
+         ops: &[RdmaOp],
+         first_wr_id: u64,
+         op: TransferOp,
+@@ -287,9 +288,9 @@
+                 );
+             }
+         }
+-        guard
+-            .post()
+-            .map_err(|e| TransferError::Backend(e.to_string()))?;
++        guard.post().map_err(|e| {
++            TransferError::Backend(format!("{e}: local_qpn={qpn}"))
++        })?;
+         Ok(ops.len())
+     }
+ 
+@@ -312,6 +313,7 @@
+                 let mut qp = session.qp.lock();
+                 let posted = Self::post_rdma_wr_chain(
+                     &mut qp,
++                    session.local_endpoint.qp_num,
+                     &ops[next_idx..next_idx + chain_len],
+                     next_wr_id,
+                     op,

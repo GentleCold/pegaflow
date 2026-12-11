@@ -20,7 +20,8 @@ from replay_clock import CLOCK
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
 DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1"))
-RUNTIME = BASE / "pr480-tp8-numa-recheck"
+RUNTIME = Path(os.environ.get("REPLAY_RUNTIME", BASE / "agentx-session-v1/runtimes"))
+HOUR_CAPS = (48, 125, 250)
 STUDY = BASE / "align-2026-12-07"
 GPU_KV_BYTES_PER_RANK = 26_789_081_088
 CAPS = (62.5, 125, 250, 500, 1000, 2000)
@@ -44,6 +45,19 @@ def digest(path):
         for block in iter(lambda: f.read(1048576), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def verify_runtime(arm):
+    directory = RUNTIME / arm / "bin/hybrid-prefix-eviction"
+    manifest = directory / "verified.sha256"
+    entries = [line.split() for line in manifest.read_text().splitlines()]
+    expected = {"engine.desc", "pegaflow-server", "pegaflow-metaserver"}
+    if not expected.issubset(name for _, name in entries):
+        raise ValueError(f"Incomplete replay runtime manifest for {arm}")
+    for checksum, name in entries:
+        if digest(directory / name) != checksum:
+            raise ValueError(f"Replay runtime checksum mismatch for {arm}/{name}")
+    return digest(manifest)
 
 
 def input_manifest(window):
@@ -111,8 +125,8 @@ def launch(cell, out, window):
             OMP_NUM_THREADS="1",
             OPENBLAS_NUM_THREADS="1",
             MKL_NUM_THREADS="1",
-            REPLAY_NO_FORK_PROTECTION="1",
             REPLAY_DCP="1",
+            REPLAY_INPUT_CACHE=str(out / ".inputs"),
             REPLAY_PRO_DEMAND=str(int(arm != "A")),
             REPLAY_GPU_PREFIX_READ=str(int(not split)),
             REPLAY_HISTORICAL_K3=str(int(model == "k3")),
@@ -120,8 +134,8 @@ def launch(cell, out, window):
             REPLAY_SERVERS_PER_REPLICA="2" if split else "1",
             REPLAY_RECORDED_TAIL=str(int(model != "hour")),
             REPLAY_MAX_MODEL_LEN="278528" if model == "hour" else "1048576",
-            REPLAY_BIN_DIR=str(RUNTIME / "copy-phase/bin"),
-            REPLAY_CONNECTOR_DIR=str(RUNTIME / "overlay"),
+            REPLAY_BIN_DIR=str(RUNTIME / arm / "bin"),
+            REPLAY_CONNECTOR_DIR=str(RUNTIME / arm / "python"),
             PYTHONPATH=str(HERE.parent),
             K31_PYTHON=str(
                 STUDY / "policy-study/k31-pro/runtime/vllm-0.35.0/bin/python"
@@ -131,8 +145,6 @@ def launch(cell, out, window):
             K3_INPUT_DIR=str(work),
             K3_DRIVE_DIR=str(drive),
         )
-        if arm == "A":
-            env["REPLAY_512_CONTROL"] = "1"
         if split:
             env["REPLAY_GB300_PAIR_NUMA"] = "1"
         with (
@@ -156,18 +168,37 @@ def main():
     p.add_argument("--jobs", type=int, default=12)
     p.add_argument("--split-jobs", type=int, default=9)
     p.add_argument("--window", choices=("full", "quick"), default="full")
+    p.add_argument("--deployment", choices=("all", "hour", "8p"), default="all")
     args = p.parse_args()
+    if args.jobs < 1 or args.split_jobs < 1:
+        p.error("worker counts must be positive")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     lock = (out / "matrix.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     selected = list(product(("pro", "k3"), ("kimi", "agentx"), "ABC", CAPS, (1,)))
     split = [
-        ("hour", "kimi", a, c, r)
-        for r, c, a in product(range(1, 6), (24, 48, 96), "ABC")
+        ("hour", "kimi", a, c, r) for r, c, a in product(range(1, 6), HOUR_CAPS, "ABC")
     ]
     plan = {
         "window": args.window,
+        "arms": {
+            arm: (RUNTIME / arm / "revision").read_text().strip() for arm in "ABC"
+        },
+        "driver_sha256": {
+            str(path.relative_to(HERE.parent)): digest(path)
+            for path in sorted(
+                [
+                    *HERE.glob("*.py"),
+                    *HERE.glob("*.json"),
+                    HERE / "capacity_sweep.sh",
+                    HERE.parent / "pro_scheduler.py",
+                    HERE.parent / "k31_layout.py",
+                ]
+            )
+            if path.name not in ("figures.py", "score.py")
+        },
+        "runtime_sha256": {arm: verify_runtime(arm) for arm in "ABC"},
         "scheduler": "vllm.AsyncScheduler",
         "clock": CLOCK,
         "k3_vllm": "0.35.0",
@@ -188,7 +219,7 @@ def main():
             print(*values, flush=True)
 
     def worker(queue):
-        while not errors:
+        while True:
             try:
                 c = queue.get_nowait()
             except Empty:
@@ -201,6 +232,10 @@ def main():
                 errors.append((c, str(exc)))
                 note("FAILED", c, str(exc))
 
+    if args.deployment == "hour":
+        selected = []
+    elif args.deployment == "8p":
+        split = []
     with ThreadPoolExecutor(args.jobs + args.split_jobs) as pool:
         futures = []
         for cells, jobs in ((selected, args.jobs), (split, args.split_jobs)):
@@ -212,7 +247,10 @@ def main():
         for f in futures:
             f.result()
     if errors:
-        raise SystemExit(f"{len(errors)} cells failed")
+        raise SystemExit(f"{len(errors)} cells failed: {errors}")
+    from score import write_scores
+
+    write_scores(out, args.deployment)
 
 
 if __name__ == "__main__":

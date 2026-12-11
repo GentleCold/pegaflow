@@ -1,15 +1,16 @@
 """Exercise the released AsyncScheduler with a timing-only GPU executor."""
 
 import json
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
 from pegaflow.connector_v2.connector import PegaKVConnectorV2, PegaWorkerMetadata
-from rank_workers import Forward, RankWorkers
+from rank_workers import RankWorkers
 from vllm.config import SchedulerConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -22,6 +23,11 @@ from vllm.v1.core.sched.scheduler import KVConnectorFactory
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+
+@lru_cache(maxsize=65536)
+def page_hash(key):
+    return key.to_bytes(32, "little")
 
 
 def build(a, profile, kv, conn, nodes):
@@ -125,13 +131,13 @@ class Batch:
     result: SchedulerOutput
     ids: list[str]
     samples: list[list[int]]
-    ready: Forward
+    posted: object = None
 
 
 class Replica:
     """One vLLM scheduler and timed executor, regardless of its cache endpoint count."""
 
-    def __init__(self, index, a, profile, kv, conn, server, nodes, copy_rate):
+    def __init__(self, index, a, profile, kv, conn, server, nodes, timing):
         self.index = index
         self.sched = build(a, profile, kv, conn, nodes)
         self.queues = RankWorkers(nodes, a.instance)
@@ -140,8 +146,23 @@ class Replica:
         self.nodes = nodes
         self.instance = a.instance
         self.bt = profile["block_tokens"]
+        # Request copies the input before scheduling. All token identity is in block_hashes.
+        self.prompt_zeros = np.zeros(a.max_model_len, dtype=np.int32)
         self.options = SamplingParams(temperature=0.0, max_tokens=1)
+        self.saves = deque()
+        # Ranks that own the same namespaces submit equal logical byte counts.
+        self.rank_save_bytes = set()
+        for node in nodes:
+            groups = node.layout.namespaces
+            for rank in range(node.tp):
+                self.rank_save_bytes.add(
+                    tuple(
+                        ns.page_bytes * len(ns.layers) if ns.roles[rank][1] else 0
+                        for ns in groups
+                    )
+                )
         self.jobs = deque()
+        self.posts = deque()
         self.io = deque()
         self.gpu_end = self.io_end = 0.0
         self.dump = {}
@@ -154,7 +175,7 @@ class Replica:
             max_batch_tokens=0,
             max_inflight_batches=0,
         )
-        self.rate = copy_rate
+        self.timing = timing
 
     def admit(self, n, now, row, keys, status):
         self.dump[n] = dict(
@@ -168,11 +189,11 @@ class Replica:
             return
         req = Request(
             str(n),
-            np.zeros(row["prompt"], dtype=np.int32),
+            self.prompt_zeros[: row["prompt"]],
             self.options,
             None,
             arrival_time=now,
-            block_hashes=[k.to_bytes(8, "little") + bytes(24) for k in keys],
+            block_hashes=list(map(page_hash, keys)),
         )
         self.sched.add_request(req)
 
@@ -212,13 +233,15 @@ class Replica:
 
     def schedule(self, now):
         while len(self.jobs) < 2 and self.sched.should_schedule():
-            if self.conn.has_pending_saves() and not (
-                self.sched.has_unfinished_requests()
-                or self.sched.has_finished_requests()
+            if (
+                (self.jobs or self.saves)
+                and self.conn.has_pending_saves()
+                and not (
+                    self.sched.has_unfinished_requests()
+                    or self.sched.has_finished_requests()
+                )
             ):
-                if self.jobs:
-                    break
-                self.queues.wait_for_saves()
+                break
             result = self.sched.schedule()
             if self.conn.error:
                 raise self.conn.error
@@ -232,29 +255,27 @@ class Replica:
                 req = self.sched.requests[rid]
                 start = req.num_computed_tokens - count
                 uncached = min(count, max(0, req.num_prompt_tokens - start))
+                duration += uncached * self.timing["forward_seconds_per_token"]
                 duration += (
-                    uncached * 0.03829658 / 1000
-                    + uncached * (2 * start + uncached) * 0.01727387 / 1e9
+                    uncached
+                    * (2 * start + uncached)
+                    * self.timing["attention_seconds_per_pair"]
                 )
                 samples.append([1] if start + count >= req.num_prompt_tokens else [])
-            if any(samples):
-                duration += 0.072071626
+            if ids:
+                duration += self.timing["batch_seconds"]
             start = max(now, self.gpu_end)
-            if plan.loads:
-                sizes = self.nodes[0].layout.namespaces
-                byte_count = sum(
-                    sizes[g].page_bytes * len(sizes[g].layers)
-                    for load in plan.loads
-                    for g, _, _ in load.blocks
-                )
-                self.io_end = max(start, self.io_end) + byte_count / self.rate
-                self.io.append((self.io_end, plan.loads))
-            elif not ids and self.io:
+            if not ids and not plan.loads and self.io:
                 duration = max(duration, self.io[0][0] - start)
             self.gpu_end = start + max(duration, 0.00001)
-            self.jobs.append(
-                Batch(self.gpu_end, result, ids, samples, self.queues.submit(plan))
+            batch = Batch(self.gpu_end, result, ids, samples)
+            self.jobs.append(batch)
+            work = result.total_num_scheduled_tokens
+            lead = min(
+                self.timing["post_lead_limit"],
+                work * self.timing["post_lead_per_token"],
             )
+            self.posts.append((max(start, self.gpu_end - lead), batch))
             st = self.stats
             st["native_steps"] += 1
             st["max_batch_tokens"] = max(
@@ -264,26 +285,67 @@ class Replica:
             st["saves"] += len(plan.saves)
             st["saves0"] += sum(i == 0 for i, _, _ in plan.saves)
             st["saves_ck"] += sum(i != 0 for i, _, _ in plan.saves)
-            if not ids:
-                break
+
+    def finish_saves(self, now):
+        while self.saves and self.saves[0][0] <= now:
+            _, plan = self.saves.popleft()
+            self.queues.submit(plan)
+
+    def enqueue_save(self, available, plan, now):
+        # Empty steps advance the watermark only after preceding saves complete.
+        end = max(available, self.saves[-1][0]) if self.saves else available
+        if plan.saves:
+            counts = Counter(g for g, _, _ in plan.saves)
+            size = max(
+                sum(count * rank[g] for g, count in counts.items())
+                for rank in self.rank_save_bytes
+            )
+            end += (
+                self.timing["save_start_seconds"]
+                + size * self.timing["save_seconds_per_byte"]
+            )
+        self.saves.append((end, plan))
+        self.finish_saves(now)
+
+    def post_forward(self, now):
+        while self.posts and self.posts[0][0] <= now:
+            _, batch = self.posts.popleft()
+            plan = batch.result.kv_connector_metadata.plan
+            if plan.loads:
+                sizes = self.nodes[0].layout.namespaces
+                byte_count = sum(
+                    sizes[g].page_bytes * len(sizes[g].layers)
+                    for load in plan.loads
+                    for g, _, _ in load.blocks
+                )
+                self.io_end = (
+                    max(now, self.io_end)
+                    + self.timing["load_start_seconds"]
+                    + byte_count * self.timing["load_seconds_per_byte"]
+                )
+                self.stats["loads"] += self.server.load(self.instance, plan.loads)
+                self.io.append((self.io_end, plan.loads))
+            available = batch.end if plan.saves else now
+            self.enqueue_save(available, plan, now)
+            recv = set()
+            while self.io and self.io[0][0] <= now:
+                _, loads = self.io.popleft()
+                recv.update(load.req_id for load in loads)
+            batch.posted = KVConnectorOutput(
+                finished_recving=recv,
+                kv_connector_worker_meta=PegaWorkerMetadata(self.queues.through()),
+            )
 
     def complete(self, now):
         completed = []
         while self.jobs and self.jobs[0].end <= now:
             batch = self.jobs.popleft()
-            batch.ready.set()
-            recv = set()
-            while self.io and self.io[0][0] <= now:
-                _, loads = self.io.popleft()
-                self.stats["loads"] += self.server.load(self.instance, loads)
-                recv.update(load.req_id for load in loads)
+            if batch.posted is None:
+                raise RuntimeError("GPU completion before host post-forward")
             output = ModelRunnerOutput(
                 batch.ids,
                 batch.samples,
-                kv_connector_output=KVConnectorOutput(
-                    finished_recving=recv,
-                    kv_connector_worker_meta=PegaWorkerMetadata(self.queues.through()),
-                ),
+                kv_connector_output=batch.posted,
             )
             # A later in-flight batch can also mention an already finished request.
             live = [rid for rid in batch.ids if rid in self.sched.requests]
@@ -295,7 +357,7 @@ class Replica:
         return completed
 
     def finish(self):
-        if self.io or self.jobs or self.sched.has_requests():
+        if self.saves or self.io or self.jobs or self.sched.has_requests():
             raise RuntimeError(f"replica {self.index} stopped with pending work")
         self.stats["worker_rpcs"] = self.queues.finish()
         self.conn.on_saved_through(self.queues.last_step)
