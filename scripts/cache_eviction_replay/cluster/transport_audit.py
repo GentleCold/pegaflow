@@ -68,7 +68,10 @@ def pressure_fetches(logs, endpoints):
             pending.discard(pair)
         elif match.re is _INVALIDATED:
             qps = active.pop(pair, set())
-            if qps and (pair in pending or qps & dropped_qps):
+            # Both transfer failures and incoming handshakes remove the current
+            # connection by peer address. A delayed teardown can therefore
+            # retire the replacement QPs after the original failure was logged.
+            if qps:
                 dropped_qps.update(qps)
                 invalidated.add(pair)
                 awaiting_retirement.difference_update(qps)

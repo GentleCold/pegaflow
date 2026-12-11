@@ -79,3 +79,35 @@ def test_racing_handshakes_after_peer_retires_its_qp(tmp_path):
     gauges[0]["pegaflow_rpc_requests_total.Internal error"] += 1
     with pytest.raises(ValueError, match="transport failures"):
         check_transport(gauges, logs=tmp_path, endpoints=peers)
+
+
+def test_delayed_teardown_removes_replacement_connection(tmp_path):
+    peers = ["10.0.0.1:1", "10.0.0.1:2"]
+    established = "RDMA connection established: remote={}, qps_per_peer=1, local_qpns=[[{}]], remote_qpns=[[{}]]"
+    left = tmp_path / "server-0.log"
+    lines = [
+        "01 " + established.format(peers[1], 10, 20),
+        f"02 RDMA transfer from {peers[1]} failed: failed to allocate fetch staging (1 x 64 bytes)",
+        f"03 connection invalidated: remote={peers[1]}",
+        f"04 RDMA transfer from {peers[1]} failed: session invalidated before batch execution: local_qpn=10",
+        "05 " + established.format(peers[1], 11, 21),
+        f"06 connection invalidated: remote={peers[1]}",
+        f"07 RDMA transfer from {peers[1]} failed: no connection for remote addr {peers[1]}",
+    ]
+    left.write_text("\n".join(lines))
+    (tmp_path / "server-1.log").write_text("")
+    gauges = [
+        {
+            "pegaflow_rpc_requests_total.ok": 1,
+            "pegaflow_rdma_fetch_total_total.prefix.error": 3,
+        },
+        {"pegaflow_rpc_requests_total.ok": 1},
+    ]
+    assert check_transport(gauges, logs=tmp_path, endpoints=peers)[0] == {
+        "staging": 1,
+        "disconnected": 2,
+    }
+    del lines[-2]
+    left.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="unexplained RDMA fetch"):
+        check_transport(gauges, logs=tmp_path, endpoints=peers)
