@@ -14,10 +14,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-MEMBER = re.compile(
-    r"Cross-node member query req=(\S+) "
-    r"outcome=(same_hit|both_miss|different_positive|one_miss)"
-)
+MEMBER = re.compile(r"Cross-node member query req=(\S+) outcome=(\w+)")
 SERVER_COUNTERS = (
     "pegaflow_pool_capacity_bytes",
     "pegaflow_pool_used_bytes",
