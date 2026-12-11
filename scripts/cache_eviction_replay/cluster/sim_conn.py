@@ -175,14 +175,11 @@ class Node:
         self.layout = layout
         self.tp = tp
         self.slices = [int(ns.page_bytes * scale) for ns in layout.namespaces]
-        unit = 1 if OBJECT_BITS == 3 else 512
         if any(
-            size < unit or size % unit or size != ns.page_bytes * scale
-            for size, ns in zip(self.slices, layout.namespaces)
+            size <= 0 or size != ns.page_bytes * scale
+            for size, ns in zip(self.slices, layout.namespaces, strict=True)
         ):
-            raise ValueError(
-                f"scaled layer/rank slot must be a multiple of {unit} bytes"
-            )
+            raise ValueError("scaled layer/rank slot must be a positive whole byte")
         self.spans = []
         for ns in layout.namespaces:
             cursor = 0
@@ -191,7 +188,7 @@ class Node:
                 (n, ns.page_bytes) for n in ns.layers
             ):
                 size = int(logical_bytes * scale)
-                if size != logical_bytes * scale:
+                if size <= 0 or size != logical_bytes * scale:
                     raise ValueError(f"inexact replay scale for {name}")
                 spans.append(struct.pack("<QQ", cursor, size))
                 cursor += size
@@ -689,8 +686,8 @@ def run(resources):
     ap.add_argument(
         "--scale",
         type=float,
-        default=1 / 64,
-        help="object and pool bytes are multiplied by this",
+        default=1 / 512,
+        help="one replay byte represents one production allocator unit (512 bytes)",
     )
     ap.add_argument(
         "--exe",
@@ -773,17 +770,13 @@ def run(resources):
     if pro:
         OBJECT_BITS = 3
         NS = [bytes([0x40 + i]) * 32 for i in range(len(kinds))]
-        if (
-            a.scale != 1 / 512
-            or os.environ.get("PEGAFLOW_REPLAY_BYTE_DIVISOR") != "512"
-        ):
-            ap.error(
-                "Pro replay requires the byte-exact 1/512 replay binary and capacity scale"
-            )
         if a.write_reference:
             ap.error(
                 "the historical equal-page oracle cannot score a multi-span layout"
             )
+    if a.scale != 1 / 512:
+        ap.error("replay allocator requires a byte scale of 1/512")
+    os.environ["PEGAFLOW_REPLAY_BYTE_DIVISOR"] = "512"
     layout = make_layout(a.tp, profile)
     full = layout.namespaces[0]
     object_bytes = full.page_bytes * len(full.layers) * full.num_groups
