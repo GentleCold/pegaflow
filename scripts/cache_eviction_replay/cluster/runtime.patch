@@ -1219,3 +1219,24 @@
                      &ops[next_idx..next_idx + chain_len],
                      next_wr_id,
                      op,
+--- a/pegaflow-transfer/src/rc_backend/mod.rs
++++ b/pegaflow-transfer/src/rc_backend/mod.rs
+@@ -448,12 +448,13 @@
+         let (registered, nic_snapshots) = {
+             let state = self.state.lock();
+ 
+-            let conn = state
+-                .addr_connections
+-                .get(remote_addr)
+-                .ok_or(TransferError::Backend(format!(
++            let Some(conn) = state.addr_connections.get(remote_addr) else {
++                // Record the failed lookup while the connection table is still locked.
++                warn!("replay RDMA connection lookup missed: remote={remote_addr}");
++                return Err(TransferError::Backend(format!(
+                     "no connection for remote addr {remote_addr}"
+-                )))?;
++                )));
++            };
+ 
+             let mut snapshots = Vec::new();
+             for (nic_idx, nic_descs) in per_nic.iter().enumerate() {

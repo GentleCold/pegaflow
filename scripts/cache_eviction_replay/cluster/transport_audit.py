@@ -1,6 +1,7 @@
 """Validate a final Prometheus scrape from every replay server."""
 
 import re
+from collections import Counter
 
 
 # RC connection logs identify both ends of a QP. A pressure rejection may
@@ -10,6 +11,7 @@ _ESTABLISHED = re.compile(
     r"local_qpns=([\[\]\d, ]+), remote_qpns=([\[\]\d, ]+)"
 )
 _INVALIDATED = re.compile(r"connection invalidated: remote=(\S+)")
+_LOOKUP_MISS = re.compile(r"replay RDMA connection lookup missed: remote=(\S+)")
 _FETCH = re.compile(r"RDMA transfer from (\S+) failed: (.+)")
 _CONNECT = re.compile(r"RDMA connect to (\S+) failed: (.+)")
 _HANDSHAKE_RPC = re.compile(
@@ -29,6 +31,7 @@ def pressure_fetches(logs, endpoints):
                 for pattern in (
                     _ESTABLISHED,
                     _INVALIDATED,
+                    _LOOKUP_MISS,
                     _FETCH,
                     _CONNECT,
                     _HANDSHAKE_RPC,
@@ -43,6 +46,9 @@ def pressure_fetches(logs, endpoints):
     pending = set()
     dropped_qps = set()
     awaiting_retirement = set()
+    last_retired = {}
+    lookup_misses = Counter()
+    traced = {n for _, n, m in events if m.re is _LOOKUP_MISS}
     counts = [{"staging": 0, "disconnected": 0} for _ in endpoints]
     for _, node, match in events:
         addr = match[1]
@@ -63,7 +69,9 @@ def pressure_fetches(logs, endpoints):
                     f"session replaced before pressure invalidation on {pair}"
                 )
             active[pair] = qps
-            dropped_qps.difference_update(qps)
+            # A handshake reply can arrive after the peer retired these very QPs.
+            if last_retired.get((peer, node)) != qps:
+                dropped_qps.difference_update(qps)
             invalidated.discard(pair)
             pending.discard(pair)
         elif match.re is _INVALIDATED:
@@ -72,10 +80,17 @@ def pressure_fetches(logs, endpoints):
             # connection by peer address. A delayed teardown can therefore
             # retire the replacement QPs after the original failure was logged.
             if qps:
+                last_retired[pair] = qps
                 dropped_qps.update(qps)
                 invalidated.add(pair)
                 awaiting_retirement.difference_update(qps)
             pending.discard(pair)
+        elif match.re is _LOOKUP_MISS:
+            if pair in active or pair not in invalidated:
+                raise ValueError(
+                    f"missing RDMA connection without a recorded teardown on {pair}"
+                )
+            lookup_misses[pair] += 1
         elif match.re is _HANDSHAKE_RPC:
             counts[node]["handshake_rpc"] = counts[node].get("handshake_rpc", 0) + 1
         elif match.re is _CONNECT:
@@ -108,13 +123,20 @@ def pressure_fetches(logs, endpoints):
                         awaiting_retirement.add(qp)
                         retired = True
                 if reason.endswith(f"no connection for remote addr {addr}"):
-                    retired = pair in invalidated and pair not in active
+                    if node in traced:
+                        # The error reaches the asynchronous fetch caller after the lookup.
+                        retired = lookup_misses[pair] > 0
+                        lookup_misses[pair] -= 1
+                    else:
+                        retired = pair in invalidated and pair not in active
                 if not retired:
                     raise ValueError(
                         f"unexplained RDMA fetch error from {addr} on node {node}: {reason}"
                     )
                 counts[node]["disconnected"] += 1
             pending.add(pair)
+    if any(lookup_misses.values()):
+        raise ValueError(f"unmatched RDMA connection lookup failures: {lookup_misses}")
     if awaiting_retirement:
         raise ValueError(
             f"missing pressure invalidation for QPs {sorted(awaiting_retirement)}"

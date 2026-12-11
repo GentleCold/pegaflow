@@ -111,3 +111,40 @@ def test_delayed_teardown_removes_replacement_connection(tmp_path):
     left.write_text("\n".join(lines))
     with pytest.raises(ValueError, match="unexplained RDMA fetch"):
         check_transport(gauges, logs=tmp_path, endpoints=peers)
+
+
+def test_handshake_reply_and_fetch_errors_can_arrive_after_teardown(tmp_path):
+    peers = ["host:1", "host:2"]
+    established = "RDMA connection established: remote={}, qps_per_peer=1, local_qpns=[[{}]], remote_qpns=[[{}]]"
+    left = tmp_path / "server-0.log"
+    left.write_text(
+        "\n".join(
+            [
+                "01 " + established.format(peers[1], 10, 20),
+                f"02 RDMA transfer from {peers[1]} failed: failed to allocate fetch staging (1 x 64 bytes)",
+                f"03 connection invalidated: remote={peers[1]}",
+                f"04 replay RDMA connection lookup missed: remote={peers[1]}",
+                "05 " + established.format(peers[1], 11, 21),
+                f"06 RDMA transfer from {peers[1]} failed: no connection for remote addr {peers[1]}",
+            ]
+        )
+    )
+    right = tmp_path / "server-1.log"
+    right.write_text(
+        "04 " + established.format(peers[0], 20, 10) + "\n"
+        f"05 RDMA transfer from {peers[0]} failed: send completion failed: local_qpn=20, status=12\n"
+    )
+    gauges = [
+        {
+            "pegaflow_rpc_requests_total.ok": 1,
+            "pegaflow_rdma_fetch_total_total.prefix.error": n,
+        }
+        for n in (2, 1)
+    ]
+    assert (
+        check_transport(gauges, logs=tmp_path, endpoints=peers)[0]["disconnected"] == 1
+    )
+    with left.open("a") as log:
+        log.write(f"\n07 replay RDMA connection lookup missed: remote={peers[1]}\n")
+    with pytest.raises(ValueError, match="without a recorded teardown"):
+        check_transport(gauges, logs=tmp_path, endpoints=peers)
