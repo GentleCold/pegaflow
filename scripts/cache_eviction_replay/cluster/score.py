@@ -282,6 +282,7 @@ def score(out, model, trace, arm, cap, ref):
         save_rejections=sum(d["rejected"]),
         fetch_staging_rejections=sum(d["fetch_pressure"]),
         fetch_disconnected=sum(d["fetch_disconnected"]),
+        fetch_handshake_conflicts=sum(d.get("fetch_handshake_conflicts", [])),
         refreshes=d["refreshes"],
         comparisons=sum(n["endpoint_comparisons"] for n in d["per_node"]),
         mismatches=sum(n["endpoint_mismatches"] for n in d["per_node"]),

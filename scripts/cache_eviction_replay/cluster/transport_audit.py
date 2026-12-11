@@ -11,6 +11,11 @@ _ESTABLISHED = re.compile(
 )
 _INVALIDATED = re.compile(r"connection invalidated: remote=(\S+)")
 _FETCH = re.compile(r"RDMA transfer from (\S+) failed: (.+)")
+_CONNECT = re.compile(r"RDMA connect to (\S+) failed: (.+)")
+_HANDSHAKE_RPC = re.compile(
+    r"RPC \[rdma_handshake\] failed: code=Internal error "
+    r"message=RDMA handshake failed: handshake to (\S+) already in progress "
+)
 _RETIRED_QP = re.compile(
     r"(?:send completion failed|session invalidated before batch execution|send queue is full or not enough resources to complete this operation): local_qpn=(\d+)\b"
 )
@@ -21,7 +26,13 @@ def pressure_fetches(logs, endpoints):
     for node, _ in enumerate(endpoints):
         with (logs / f"server-{node}.log").open(errors="replace") as src:
             for line in src:
-                for pattern in (_ESTABLISHED, _INVALIDATED, _FETCH):
+                for pattern in (
+                    _ESTABLISHED,
+                    _INVALIDATED,
+                    _FETCH,
+                    _CONNECT,
+                    _HANDSHAKE_RPC,
+                ):
                     if match := pattern.search(line):
                         events.append((line.split(maxsplit=1)[0], node, match))
                         break
@@ -36,7 +47,7 @@ def pressure_fetches(logs, endpoints):
     for _, node, match in events:
         addr = match[1]
         if addr not in endpoints:
-            if match.re is _FETCH:
+            if match.re in (_FETCH, _CONNECT, _HANDSHAKE_RPC):
                 raise ValueError(
                     f"RDMA fetch from unknown endpoint {addr} on node {node}"
                 )
@@ -57,11 +68,24 @@ def pressure_fetches(logs, endpoints):
             pending.discard(pair)
         elif match.re is _INVALIDATED:
             qps = active.pop(pair, set())
-            if pair in pending and qps:
+            if qps and (pair in pending or qps & dropped_qps):
                 dropped_qps.update(qps)
                 invalidated.add(pair)
                 awaiting_retirement.difference_update(qps)
             pending.discard(pair)
+        elif match.re is _HANDSHAKE_RPC:
+            counts[node]["handshake_rpc"] = counts[node].get("handshake_rpc", 0) + 1
+        elif match.re is _CONNECT:
+            local_conflict = "handshake to this peer already in progress"
+            remote_conflict = (
+                "RdmaHandshake RPC failed: code: 'Internal error', "
+                f'message: "RDMA handshake failed: handshake to {endpoints[node]} already in progress"'
+            )
+            if match[2].strip() not in (local_conflict, remote_conflict):
+                raise ValueError(
+                    f"unexplained RDMA connect error from {addr}: {match[2]}"
+                )
+            counts[node]["handshake"] = counts[node].get("handshake", 0) + 1
         else:
             reason = match[2].strip()
             if reason.startswith("failed to allocate fetch staging "):
@@ -105,7 +129,7 @@ def check_transport(gauges, rejected=None, logs=None, endpoints=()):
     )
     counts = (
         pressure_fetches(logs, endpoints)
-        if logs and has_errors
+        if logs and (has_errors or any(g.get("handshake_rpc_internal") for g in gauges))
         else [{"staging": 0, "disconnected": 0} for _ in gauges]
     )
     for node, samples in enumerate(gauges):
@@ -115,7 +139,16 @@ def check_transport(gauges, rejected=None, logs=None, endpoints=()):
             for k, v in samples.items()
             if k.startswith("pegaflow_rdma_fetch_total_total.") and k.endswith(".error")
         )
-        explained = reported > 0 and sum(counts[node].values()) == reported
+        events = counts[node]
+        logged = events["staging"] + events["disconnected"] + events.get("handshake", 0)
+        if reported != logged:
+            errors["RDMA failed fetches / classified log entries"] = (reported, logged)
+        handshake = events.get("handshake_rpc", 0)
+        if samples.get("handshake_rpc_internal", 0) != handshake:
+            errors["RDMA handshake RPC internal / logged conflicts"] = (
+                samples.get("handshake_rpc_internal", 0),
+                handshake,
+            )
         expected = rejected[node] if rejected is not None else 0
         if samples.get("save_rpc_internal", 0) != expected:
             errors["save RPC internal / classified pool rejections"] = (
@@ -128,11 +161,11 @@ def check_transport(gauges, rejected=None, logs=None, endpoints=()):
             elif value:
                 if (
                     name == "pegaflow_rpc_requests_total.Internal error"
-                    and value == expected
+                    and value == expected + handshake
                 ):
                     continue
                 if (
-                    explained
+                    reported == logged
                     and name.startswith("pegaflow_rdma_fetch_total_total.")
                     and name.endswith(".error")
                 ):

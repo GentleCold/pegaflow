@@ -41,3 +41,41 @@ def test_fetch_failure_must_match_a_pressure_invalidated_qp(tmp_path):
     left.write_text(left.read_text().split("03 connection invalidated")[0])
     with pytest.raises(ValueError, match="missing pressure invalidation"):
         check_transport(gauges, [0, 0], tmp_path, peers)
+
+
+def test_racing_handshakes_after_peer_retires_its_qp(tmp_path):
+    peers = ["10.0.0.1:1", "10.0.0.1:2"]
+    logs = [
+        [
+            "01 RDMA connection established: remote={p}, qps_per_peer=1, local_qpns=[[10]], remote_qpns=[[20]]",
+            "02 RDMA transfer from {p} failed: failed to allocate fetch staging (1 x 64 bytes)",
+            "03 connection invalidated: remote={p}",
+            "05 RPC [rdma_handshake] failed: code=Internal error message=RDMA handshake failed: handshake to {p} already in progress elapsed_ms=1",
+        ],
+        [
+            "01 RDMA connection established: remote={p}, qps_per_peer=1, local_qpns=[[20]], remote_qpns=[[10]]",
+            "04 connection invalidated: remote={p}",
+            "04a RDMA transfer from {p} failed: no connection for remote addr {p}",
+            "06 RDMA connect to {p} failed: handshake to this peer already in progress",
+            "07 RDMA connect to {p} failed: RdmaHandshake RPC failed: code: 'Internal error', message: \"RDMA handshake failed: handshake to 10.0.0.1:2 already in progress\"",
+        ],
+    ]
+    for node, lines in enumerate(logs):
+        (tmp_path / f"server-{node}.log").write_text(
+            "\n".join(lines).format(p=peers[1 - node])
+        )
+    gauges = [
+        {
+            "pegaflow_rpc_requests_total.ok": 1,
+            "pegaflow_rdma_fetch_total_total.prefix.error": n,
+        }
+        for n in (1, 3)
+    ]
+    gauges[0].update(
+        {"pegaflow_rpc_requests_total.Internal error": 1, "handshake_rpc_internal": 1}
+    )
+    result = check_transport(gauges, logs=tmp_path, endpoints=peers)
+    assert result[1] == {"staging": 0, "disconnected": 1, "handshake": 2}
+    gauges[0]["pegaflow_rpc_requests_total.Internal error"] += 1
+    with pytest.raises(ValueError, match="transport failures"):
+        check_transport(gauges, logs=tmp_path, endpoints=peers)

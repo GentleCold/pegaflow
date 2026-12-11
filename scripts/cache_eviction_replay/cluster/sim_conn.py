@@ -79,6 +79,13 @@ def metrics(port):
             ):
                 out["save_rpc_internal"] = out.get("save_rpc_internal", 0) + int(value)
             if (
+                name == "pegaflow_rpc_requests_total.Internal error"
+                and 'method="rdma_handshake"' in parts[0]
+            ):
+                out["handshake_rpc_internal"] = out.get(
+                    "handshake_rpc_internal", 0
+                ) + int(value)
+            if (
                 name == "pegaflow_rpc_requests_total.ok"
                 and 'method="refresh_prefix"' in parts[0]
             ):
@@ -1219,6 +1226,9 @@ def run(resources):
                 saved_total=saved_total,
                 rejected=rejected,
                 fetch_pressure=[c["staging"] for c in fetch_pressure],
+                fetch_handshake_conflicts=[
+                    c.get("handshake", 0) for c in fetch_pressure
+                ],
                 fetch_disconnected=[c["disconnected"] for c in fetch_pressure],
                 save_rejection_reason="pinned_pool_exhausted",
                 connector=connstats,
