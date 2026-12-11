@@ -1,6 +1,6 @@
 # Kimi and AgentX cache replay
 
-Use `run.sh` on the prepared 4090 host. Set `REPLAY_DATA` to select a different frozen data root. Reusing an output directory resumes its verified cells after checking the input fingerprints. The renderer needs Matplotlib and a Chinese font.
+Use `run.sh` on the prepared 4090 host. The prepared `inputs` and `runtimes` directories next to the deployed code select the serving-rendered workloads and the paired PR binaries. Set `REPLAY_DATA` to select a different frozen data root. Reusing an output directory resumes its verified cells after checking the input fingerprints. The renderer needs Matplotlib and a Chinese font.
 
 ```bash
 base=/root/kexi/evict-sim/agentx-session-v1

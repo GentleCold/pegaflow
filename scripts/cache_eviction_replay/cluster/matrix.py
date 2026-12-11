@@ -19,7 +19,7 @@ from replay_clock import CLOCK
 
 HERE = Path(__file__).resolve().parent
 BASE = Path("/root/kexi/evict-sim")
-DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1"))
+DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1/inputs"))
 RUNTIME = Path(os.environ.get("REPLAY_RUNTIME", BASE / "agentx-session-v1/runtimes"))
 HOUR_CAPS = (48, 96, 192)
 STUDY = BASE / "align-2026-12-07"
@@ -196,7 +196,7 @@ def main():
                     HERE.parent / "k31_layout.py",
                 ]
             )
-            if path.name not in ("figures.py", "score.py")
+            if not path.name.startswith(".") and path.name not in ("figures.py", "score.py")
         },
         "runtime_sha256": {arm: verify_runtime(arm) for arm in "ABC"},
         "scheduler": "vllm.AsyncScheduler",
