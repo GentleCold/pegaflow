@@ -8,7 +8,7 @@ written by http_score.py.
 
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import matplotlib
@@ -60,6 +60,11 @@ def load(roots):
         for field, value in group[0].items():
             if type(value) in (int, float):
                 cell[field] = sum(run[field] for run in group) / len(group)
+        # Outcome shares are taken over the queries of all runs.
+        members = Counter()
+        for run in group:
+            members.update(run.get("member_outcomes") or {})
+        cell["member_outcomes"] = dict(members)
         cells[key] = cell
     return cells
 
