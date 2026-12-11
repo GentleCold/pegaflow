@@ -14,10 +14,10 @@ python3 "$base/code/cluster/figures.py" "$base/runs/full/results/scored.json" "$
 
 | View | Source selection | Sessions or streams | Requests | Input tokens |
 | --- | --- | ---: | ---: | ---: |
-| `kimi/full` | Entire annotated capture | 7,228 | 84,938 | 6,804,978,536 |
-| `kimi/quick900` | Beijing time 14:00–14:15 on September 5 | 1,267 | 10,006 | 785,872,262 |
+| `kimi/full` | Entire annotated capture | 7,228 | 84,938 | 6,798,619,531 |
+| `kimi/quick900` | Beijing time 14:00–14:15 on September 5 | 1,267 | 10,006 | 785,543,387 |
 | `agentx/full` | All 393 original Weka agent trees | 9,843 | 98,827 | 21,635,381,376 |
-| `kimi/hour` | 126 selected sessions, all their arrivals within 14:40–15:40 | 126 | 1,508 | 125,307,960 |
+| `kimi/hour` | 126 selected sessions, all their arrivals within 14:40–15:40 | 126 | 1,508 | 125,219,325 |
 
 Kimi groups by the archived `session_gen_id`. Each turn carries its full recorded history, tools and template options. Every recorded image position contains the same fixed 128×128 PNG used by llm-deploy-ops. One tokenization produces the prompt length and the 1,408-token Pro and 768-token K3 page chains. The hour request IDs and their order are pinned by SHA-256 in `mixed_views.py`.
 
@@ -35,13 +35,13 @@ The 8P matrix compares PR #480 (A), byte-bounded reclamation and selective check
 
 With that GPU budget, the K3 admission check accepts 98,727 AgentX requests. With room for the peak KDA state allocation, its 100 over-limit requests contain 97,508,992 tokens. They are dispatched, recorded as GPU-capacity rejections and release dependent turns immediately. Hit percentages include all input tokens. The chart reports unserved tokens separately from cache misses. All other model/workload combinations fit this single-request check.
 
-The remaining 45 cells replay the hour view at **48, 96 and 192 decimal GB per Pod**, five cold runs per arm. Each run uses two four-rank cache servers for one TP8/DCP1 replica, disables GPU prefix reads and generates one output token. All 1,508 requests enter the denominator. On this manifest the cold serial content ceiling is 92.06926%. Under archived response timing, making cache entries visible at response completion gives 92.05128%. The projected peak of simultaneously useful recovery objects is 46.811684864 GB/Pod. Across the entire hour their unique bytes total 371.725824 GB/Pod. Real elapsed time and hit rates depend on the serving system. The figure renderer uses `results/scored.json` and its sibling `hour.json`.
+The remaining 45 cells replay the hour view at **48, 96 and 192 decimal GB per Pod**, five cold runs per arm. Each run uses two four-rank cache servers for one TP8/DCP1 replica, disables GPU prefix reads and generates one output token. All 1,508 requests enter the denominator. The serial content ceiling is 92.06134%, using 115,278,592 tokens from previously seen complete Pro pages. The figure renderer uses `results/scored.json` and its sibling `hour.json`.
 
 Use `run.sh --full OUTPUT --deployment hour` to run and score the 45 deployment-matched simulations first. Continue in the same directory with `--deployment 8p` to run the 72 capacity cells. Both commands use the same plan and replay engine. The default runs and scores both deployments. Within a run, identical inputs share a read-only index of page IDs and the eight-replica routing decisions.
 
 ## Prepare inputs
 
-The archive host reads Kimi source shards from `/data/replay/kimik3h_3hour/session` and stores the normalized bodies under `/data/k3/agentx-session-v1/kimi`. Each view points into shared gzip packs using a per-request offset and payload hash. The simulator needs only page keys, clocks, profiles and turn plans. To rebuild into a **new** data directory, run the preparation scripts from this directory. The Kimi encoder also needs the tokenizer and image processor from the pinned model checkpoint and the llm-deploy-ops checkout on its Python path. Use the upstream Weka environment for the AgentX loader and all plan builds. On the prepared 4090 host, `HARNESS_PY=/root/kexi/evict-sim/agentx-session-v1/harness/bin/python`.
+The archive host reads Kimi source shards from `/data/replay/kimik3h_3hour/session` and stores the normalized bodies under `/data/k3/agentx-session-v1/kimi`. Each view points into shared gzip packs using a per-request offset and payload hash. The simulator needs only page keys, clocks, profiles and turn plans. To rebuild into a **new** data directory, run the preparation scripts from this directory. The Kimi encoder uses the vLLM 0.35.0 chat message postprocessor, the tokenizer and image processor from the pinned model checkpoint and the llm-deploy-ops checkout on its Python path. Use the upstream Weka environment for the AgentX loader and all plan builds. On the prepared 4090 host, `HARNESS_PY=/root/kexi/evict-sim/agentx-session-v1/harness/bin/python`.
 
 ```bash
 mkdir -p "$OUT"

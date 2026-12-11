@@ -6,6 +6,7 @@ import io
 import json
 import sys
 from array import array
+from copy import deepcopy
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -67,9 +68,17 @@ def image_record(ref):
 
 
 def tokenize(body, tokenizer, vision):
+    from vllm.renderers.chat_utils.chat_message import _postprocess_messages
+
     if body.get("mm_processor_kwargs"):
         raise ValueError("Capture resolved model inputs for nondefault MM processing")
-    messages = body["messages"]
+    # vLLM forwards top-level tools to the template and parses historical
+    # assistant arguments in place. Preserve the body used for HTTP replay.
+    messages = deepcopy(body["messages"])
+    for message in messages:
+        if message["role"] == "system":
+            message.pop("tools", None)
+    _postprocess_messages(messages)
     raw_media = list(media_items(messages))
     if raw_media and any(m["role"] == "tool" for m in messages):
         # The pinned template reorders parallel tool results. Match its order before

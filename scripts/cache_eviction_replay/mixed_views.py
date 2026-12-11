@@ -143,8 +143,8 @@ def publish(out, rows):
         if name == "hour" and (len(indices), len(groups), total, hits, images) != (
             1508,
             126,
-            125307960,
-            115370112,
+            125219325,
+            115278592,
             602,
         ):
             raise ValueError("One-hour cohort differs from the reviewed capture")
