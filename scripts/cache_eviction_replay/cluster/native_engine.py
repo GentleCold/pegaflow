@@ -135,9 +135,9 @@ class Batch:
 class Replica:
     """One vLLM scheduler, regardless of its cache endpoint count.
 
-    As in the engine core, up to two scheduled batches are outstanding. Every
-    tick finishes the oldest one, so each replica advances by one scheduler
-    step per tick whatever the batch holds.
+    As in the engine core, up to two scheduled batches are outstanding. A tick
+    is one forward pass: it finishes the oldest batch. The worker returns a
+    batch without scheduled tokens at once, see `skips_forward`.
     """
 
     def __init__(self, index, a, profile, kv, conn, server, nodes):
@@ -255,6 +255,21 @@ class Replica:
             st["saves"] += len(plan.saves)
             st["saves0"] += sum(i == 0 for i, _, _ in plan.saves)
             st["saves_ck"] += sum(i != 0 for i, _, _ in plan.saves)
+
+    def skips_forward(self):
+        """Whether the oldest batch returns before the next forward pass ends.
+
+        A batch without scheduled tokens costs the worker no forward pass. The
+        driver finishes it within the tick when that changes the next schedule:
+        it issues loads, reports loads, or frees the slot ahead of a forward
+        pass. A lone batch that does none of these waits for the tick.
+        """
+        if not self.jobs or self.jobs[0].ids:
+            return False
+        plan = self.jobs[0].result.kv_connector_metadata.plan
+        return bool(
+            plan.loads or self.loading or (len(self.jobs) > 1 and self.jobs[1].ids)
+        )
 
     def complete(self, now):
         """Finish the oldest batch and return the requests that ended with it."""

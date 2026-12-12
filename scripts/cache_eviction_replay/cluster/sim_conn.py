@@ -936,10 +936,16 @@ def run(resources):
                 if status:
                     respond(n)
         clock.publish(tick)
-        fleet.flush()
-        for replica in replicas:
-            replica.schedule(tick)
-        fleet.settle()
+        while True:
+            fleet.flush()
+            for replica in replicas:
+                replica.schedule(tick)
+            fleet.settle()
+            idle = [replica for replica in replicas if replica.skips_forward()]
+            if not idle:
+                break
+            for replica in idle:
+                replica.complete(tick)
         if not any(replica.jobs for replica in replicas):
             if queue.pending:
                 raise RuntimeError(f"{queue.pending} requests cannot be scheduled")

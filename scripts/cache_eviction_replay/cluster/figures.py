@@ -270,6 +270,7 @@ def real(cells, runs, dest):
         left=1.9 / width, right=0.98, top=1 - 2.35 / 9.6, bottom=4.1 / 9.6, wspace=0.12
     )
     sample = next(iter(measured.values()))
+    tick = next(c["tick_seconds"] for k, c in cells.items() if k[0] == "tp8")
     heading(
         fig,
         "Kimi-K3.1-Pro 跨机 TP8　同一份负载的模拟与真机",
@@ -324,7 +325,7 @@ def real(cells, runs, dest):
     fig.text(
         0.041,
         0.38 / 9.6,
-        f"每格数字为 模拟 / 真机。两者用同一份 {sample['requests']:,.0f} 条的清单和同一套准入规则（32 并发），模拟的耗时按每个调度步 0.7 秒折算。"
+        f"每格数字为 模拟 / 真机。两者用同一份 {sample['requests']:,.0f} 条的清单和同一套准入规则（32 并发），模拟的耗时按每个调度步 {tick:g} 秒折算。"
         "跨机缺成员 = 两个 Pod 的检查点成员查询中 one_miss + both_miss 的占比（PR #481 起才有该查询）。",
         size=10,
         color=MUTED,

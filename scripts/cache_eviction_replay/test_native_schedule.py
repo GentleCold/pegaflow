@@ -49,3 +49,21 @@ def test_loads_return_with_the_next_batch_and_saves_follow_the_scheduler_update(
     assert received == [set(), {"7"}]
     assert [e if e == "save" else e[0] for e in events] == ["update", "save"] * 2
     assert replica.stats["loads"] == 1 and not replica.loading
+
+
+def test_only_a_useful_tokenless_batch_skips_the_forward_pass():
+    def batch(ids=(), loads=()):
+        plan = NS(loads=list(loads), saves=[])
+        return Batch(NS(kv_connector_metadata=NS(plan=plan)), list(ids), [])
+
+    cases = [
+        ("forward pass", [batch(["1"])], set(), False),
+        ("lone and idle", [batch()], set(), False),
+        ("issues loads", [batch(loads=[1])], set(), True),
+        ("reports loads", [batch()], {"7"}, True),
+        ("ahead of a forward pass", [batch(), batch(["1"])], set(), True),
+        ("ahead of an idle batch", [batch(), batch()], set(), False),
+    ]
+    for name, jobs, loading, expected in cases:
+        replica = NS(jobs=deque(jobs), loading=loading)
+        assert Replica.skips_forward(replica) is expected, name

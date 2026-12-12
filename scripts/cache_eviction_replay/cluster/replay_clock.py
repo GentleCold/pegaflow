@@ -1,9 +1,10 @@
 """Scheduler ticks as the replay clock."""
 
 CLOCK = "scheduler-ticks-v1"
-# A full 16,384-token prefill step of the TP8 GB300 replica takes about 0.7 s.
-# The servers read tick * TICK_SECONDS for lease, transfer-lock and in-flight ages.
-TICK_SECONDS = 0.7
+# A full 16,384-token prefill step of the TP8 GB300 replica takes 0.622 s, the
+# median over ten HTTP runs. The servers read tick * TICK_SECONDS for lease,
+# transfer-lock and in-flight ages.
+TICK_SECONDS = 0.622
 # The replay server holds each save's allocations for its GB300 copy time
 # (21,762,048 bytes in 0.4279 ms), compressed by this factor.
 COPY_BYTES_PER_SECOND = 21762048 / 0.0004279
