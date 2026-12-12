@@ -269,7 +269,10 @@ def replay_namespaces(config, profile):
             slots[n] != spec.page_size_bytes for n, spec in specs.items()
         ):
             raise ValueError(f"Invalid rank split or BLHNC placement for group {gid}")
-        roles = _roles(contents.pop(), (0,) * par.world_size)
+        # The connector keeps one copy of a part per CPU socket; one socket
+        # unless the profile lists the socket of each rank.
+        sockets = tuple(profile.get("rank_sockets") or (0,) * par.world_size)
+        roles = _roles(contents.pop(), sockets)
         layers = tuple(specs)
         packed_spans = ()
         sizes = {slots[n] for n in layers}

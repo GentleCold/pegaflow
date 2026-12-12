@@ -730,6 +730,10 @@ def run(resources):
     a = ap.parse_args()
 
     profile = json.loads(Path(a.layout).read_text())
+    if a.servers_per_replica > 1:
+        # A GB300 pod has ranks 0, 1 next to one socket and 2, 3 next to the
+        # other; REPLAY_GB300_PAIR_NUMA pins the server's pools the same way.
+        profile["rank_sockets"] = [0, 0, 1, 1] * a.servers_per_replica
     pro = bool(profile.get("group_block_tokens"))
     if pro:
         from k31_layout import connector_profile
@@ -998,7 +1002,11 @@ def run(resources):
     loc = sum(row["lb"] * BT for row in scored)
     ext = sum((row["rb"] - row["lb"]) * BT for row in scored)
     ram = sum(row["ram_pages"] * BT for row in scored if row["rb"] > row["lb"])
-    sizes = [ns.page_bytes * len(ns.layers) * ns.num_groups for ns in layout.namespaces]
+    # Bytes of one object over every server of a replica.
+    sizes = [
+        sum(ns.page_bytes * len(ns.layers) * ns.num_groups for ns in group)
+        for group in zip(*(shard.namespaces for shard in shard_layouts), strict=True)
+    ]
     window = layout.groups[-1] if layout.groups[-1].kind == sem.WINDOW else None
     ceiling, reachable = serial_bounds(
         [

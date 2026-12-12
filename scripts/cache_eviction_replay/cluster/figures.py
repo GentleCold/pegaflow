@@ -37,7 +37,7 @@ MNAME = {"pro": "Kimi-K3.1-Pro", "k3": "Kimi-K3"}
 TNAME = {"kimi": "Kimi 含图", "agentx": "AgentX"}
 DNAME = {
     "8p": "8 个 TP8 副本，每副本 1 个缓存服务，开启 GPU 前缀复用与前缀感知路由",
-    "tp8": "1 个跨机 TP8 副本，每 Pod 1 个缓存服务，关闭 GPU 前缀读取",
+    "tp8": "1 个跨机 TP8 副本，每 Pod 1 个缓存服务、每个 socket 存一份，关闭 GPU 前缀读取",
 }
 UNIT = {"8p": "GB / 副本", "tp8": "GB / Pod"}
 
