@@ -266,6 +266,13 @@ class Node:
             raise RuntimeError(reply.status.message)
         outcome = reply.WhichOneof("outcome")
         if outcome == "loading":
+            # From #481 on, a running prefix fetch reports its planned end.
+            loading = reply.loading
+            if (
+                "planned_hit_blocks" in loading.DESCRIPTOR.fields_by_name
+                and loading.HasField("planned_hit_blocks")
+            ):
+                return reply.query_id, QueryLoading(loading.planned_hit_blocks)
             return reply.query_id, QueryLoading()
         if outcome != "ready":
             raise ValueError("query reply without outcome")

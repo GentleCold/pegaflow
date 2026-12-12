@@ -18,7 +18,7 @@ from threading import Lock
 from replay_clock import CLOCK
 
 HERE = Path(__file__).resolve().parent
-BASE = Path("/root/kexi/evict-sim")
+BASE = Path(os.environ.get("REPLAY_BASE", "/root/kexi/evict-sim"))
 DATA = Path(os.environ.get("REPLAY_DATA", BASE / "agentx-session-v1/views"))
 RUNTIME = Path(os.environ.get("REPLAY_RUNTIME", BASE / "agentx-session-v1/runtimes"))
 STUDY = BASE / "align-2026-12-07"
@@ -30,9 +30,11 @@ DEPLOYMENTS = {
 }
 MODELS = ("pro", "k3")
 TRACES = ("kimi", "agentx")
-# A: #480. T: A + resident tail. TB: T + byte-bounded reclaim. B: #481. C: #482.
-ARMS = ("A", "T", "TB", "B", "C")
-BYTE_BOUNDED = ("TB", "B", "C")
+# A: #480. T: A + resident tail. TB: T + byte-bounded reclaim. TBM: TB + one
+# recovery point per member query. B: #481, TBM + the member query sent while
+# the prefix loads. C: #482.
+ARMS = ("A", "T", "TB", "TBM", "B", "C")
+BYTE_BOUNDED = ("TB", "TBM", "B", "C")
 
 
 def view(deployment, trace):

@@ -6,9 +6,10 @@ export PYTHONPATH="$driver_dir:$driver_dir/..${PYTHONPATH:+:$PYTHONPATH}"
 root=${1:?output root}
 mkdir -p "$root"
 root=$(realpath "$root")
-pro_layout=${K31_PROFILE_DIR:-/root/kexi/evict-sim/align-2026-12-07/research/k31-profile}/k31-prefill.json
+profile_dir=${K31_PROFILE_DIR:-/root/kexi/evict-sim/align-2026-12-07/research/k31-profile}
+pro_layout=$profile_dir/k31-prefill.json
 if [[ ${REPLAY_HISTORICAL_K3:-0} == 1 ]]; then
-    layout=/root/kexi/evict-sim/align-2026-12-07/research/kimi-layout.json
+    layout=$(dirname "$profile_dir")/kimi-layout.json
     inputs=${K3_INPUT_DIR:?missing K3 page-key directory}
     drive=${K3_DRIVE_DIR:?missing workload clock directory}
 else
@@ -20,8 +21,9 @@ python=${K31_PYTHON:-/root/kexi/evict-sim/align-2026-12-07/policy-study/k31-pro/
 [[ -x $python ]] || { echo "Missing vLLM 0.35.0 interpreter: $python" >&2; exit 2; }
 python=$(realpath -s "$python")
 runtime=/root/kexi/evict-sim/pr480-tp8-numa-recheck
-export PYTHONHOME=/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu
-export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$PYTHONHOME/lib
+# The servers embed Python and link CUDA 13: both differ per replay host.
+export PYTHONHOME=${SIM_PYTHONHOME:-/root/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu}
+export LD_LIBRARY_PATH=${SIM_CUDA_LIB:-/usr/local/cuda-13.0/lib64}:$PYTHONHOME/lib
 export PATH="$(dirname "$python"):$PATH"
 export TOKIO_WORKER_THREADS=4
 # Both layouts use the Pro prefill limits and the same per-rank byte ceiling.
@@ -47,6 +49,8 @@ common=("$inputs/work.jsonl" "$drive/drive.jsonl"
         --tp 8 --gpu "$gpu_blocks" --chunk "$chunk" --max-num-seqs "$max_seqs"
         --concurrency "${REPLAY_CONCURRENCY:?missing request concurrency}"
         --max-model-len "${REPLAY_MAX_MODEL_LEN:-1048576}")
+if [[ -n ${SIM_HOST:-} ]]; then common+=(--host "$SIM_HOST"); fi
+if [[ -n ${SIM_NICS:-} ]]; then common+=(--nics "$SIM_NICS"); fi
 case ${REPLAY_GPU_PREFIX_READ:-1} in
     0) common+=(--disable-gpu-prefix-read) ;;
     1) ;;
@@ -74,12 +78,13 @@ run() {
         return 2
     fi
     mkdir "$d" || return 1
-    local rc=0
-    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$overlay}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/time -f '%e' -o "$d/wall-seconds" \
+    local rc=0 started=$EPOCHREALTIME
+    PYTHONPATH="${REPLAY_CONNECTOR_DIR:-$overlay}${PYTHONPATH:+:$PYTHONPATH}" \
         "$python" "$driver_dir/sim_conn.py" "${common[@]}" "${flags[@]}" \
         --exe "$binary" --server-logs "$d" \
         --base-port "$((24000+idx*20))" --meta-port "$((19000+idx*20))" \
         --pool-gib "$pool_gib" --dump "$d/requests.jsonl" > "$d/result.json" 2>"$d/driver.log" || rc=$?
+    awk -v a="$started" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f\n", b - a }' > "$d/wall-seconds"
     echo "$rc" > "$d/exit"
     return "$rc"
 }

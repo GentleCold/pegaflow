@@ -28,10 +28,11 @@ TIERS = (
     ("rdma_tokens", "#91C4C1", "对端 RDMA"),
 )
 MISS = "#e9eef1"
-ARMS = ("A", "T", "TB", "B", "C")
+ARMS = ("A", "T", "TB", "TBM", "B", "C")
 LABEL = (
     "A  PR #480     T  A + 拉取后续接本机尾巴     TB  T + 按字节回收（每轮 4 GiB）     "
-    "B  PR #481：TB + 只拉一个恢复点的 KDA / SWA     C  PR #482：B + 单池 stride 淘汰（α = 0.15）"
+    "TBM  TB + 只拉一个恢复点的 KDA / SWA\n"
+    "B  PR #481：TBM + FULL 拉取期间先查恢复点     C  PR #482：B + 单池 stride 淘汰（α = 0.15）"
 )
 MNAME = {"pro": "Kimi-K3.1-Pro", "k3": "Kimi-K3"}
 TNAME = {"kimi": "Kimi 含图", "agentx": "AgentX"}
@@ -117,13 +118,13 @@ def hits(cells, deployment, model, dest):
     fig, axes = plt.subplots(
         len(traces),
         len(caps),
-        figsize=(4.6 * len(caps) + 2.4, 5.1 * len(traces) + 5.9),
+        figsize=(4.6 * len(caps) + 2.4, 5.1 * len(traces) + 7.25),
         sharey=True,
         squeeze=False,
     )
     height = fig.get_figheight()
     fig.subplots_adjust(
-        left=0.1, right=0.985, top=1 - 2.35 / height, bottom=4.6 / height, hspace=1.2
+        left=0.1, right=0.985, top=1 - 2.35 / height, bottom=5.95 / height, hspace=1.2
     )
     sample = next(v for k, v in cells.items() if k[:2] == (deployment, model))
     heading(
@@ -207,9 +208,14 @@ def hits(cells, deployment, model, dest):
                             dict(color="#426d72", size=9),
                         ),
                         (
-                            "可达 / 上限",
-                            f"{reachable:.1f} / {ceiling:.1f}",
-                            dict(color=ORACLE, size=8),
+                            "串行可达",
+                            f"{reachable:.1f}",
+                            dict(color=ORACLE, size=9),
+                        ),
+                        (
+                            "内容上限",
+                            f"{ceiling:.1f}",
+                            dict(color=ORACLE, size=9),
                         ),
                         (
                             "GPU 忙 %",
@@ -229,7 +235,7 @@ def hits(cells, deployment, model, dest):
                     ),
                     j == 0,
                 )
-    fig.text(0.041, 0.95 / height, LABEL, size=11.5, color=INK)
+    fig.text(0.041, 0.95 / height, LABEL, size=11.5, color=INK, va="bottom")
     fig.text(
         0.041,
         0.3 / height,

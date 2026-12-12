@@ -39,7 +39,7 @@ python replay_view.py "$OUT/agentx/full" "$VIEWS/agentx/tp8" --concurrency 32 --
 
 ## Simulate
 
-Run on the prepared 4090 host. `REPLAY_DATA` selects the views directory and `REPLAY_RUNTIME` the per-arm runtimes. Finished cells are skipped when an output directory is reused. `figures.py` averages each cell over the run roots it is given; a 3,000-request `tp8` cell moves by about ±1.5 points between runs, so `tp8` figures use three.
+Run on the prepared 4090 host. `REPLAY_BASE` holds the interpreter and model profiles, `REPLAY_DATA` selects the views directory and `REPLAY_RUNTIME` the per-arm runtimes. `SIM_PYTHONHOME`, `SIM_CUDA_LIB`, `SIM_HOST` and `SIM_NICS` override the embedded Python, the CUDA library directory, the address the servers advertise and their RDMA device on a host that differs from the default one. Finished cells are skipped when an output directory is reused. `figures.py` averages each cell over the run roots it is given; a 3,000-request `tp8` cell moves by about ±1.5 points between runs, so `tp8` figures use three.
 
 ```bash
 python3 cluster/matrix.py "$RUNS/main"                       # every deployment, model, trace, arm
@@ -60,10 +60,11 @@ The arms stack the changes of the three PRs:
 | `A` | #480 |
 | `T` | A + resident tail after a prefix fetch |
 | `TB` | T + byte-bounded pressure reclaim |
-| `B` | #481: TB + one recovery point per member query |
+| `TBM` | TB + one recovery point per member query |
+| `B` | #481: TBM + the member query sent while the prefix loads |
 | `C` | #482: B + single-pool `stride` eviction |
 
-`8p` runs K3.1-Pro and K3. `tp8` runs K3.1-Pro only, because the two-Pod rank placement was recorded for that model. `tp8` has no peers to fetch from, so `T` behaves as `A` there.
+`8p` runs K3.1-Pro and K3. `tp8` runs K3.1-Pro only, because the two-Pod rank placement was recorded for that model. `tp8` has no peers to fetch from, so `T` behaves as `A` and `B` as `TBM` there.
 
 A `tp8` Pod has ranks 0 and 1 next to one CPU socket and ranks 2 and 3 next to the other. As the connector does for a hybrid model, each Pod's server keeps one copy of a replicated part per socket, in a pool split between the two NUMA nodes. An `8p` replica is modeled as one socket with one pool and one copy.
 
@@ -71,7 +72,7 @@ Every replica runs the vLLM 0.35.0 `AsyncScheduler` (`cluster/native_engine.py`)
 
 Time is counted in forward passes. As in the engine core, a replica keeps up to two scheduled batches outstanding, and every tick finishes the oldest one on every replica. The worker returns a batch without scheduled tokens at once, so the driver finishes such a batch within the tick when it issues loads, reports loads or sits ahead of a batch with tokens. Loads issued by one batch are reported with the next, a batch's saves are stored before the next step is scheduled, and responses free their admission slot between ticks. A query that starts a peer fetch is the one step the servers finish on their own clock, so the driver waits after each tick's scheduling until no server has a query fetch running; hit tiers then do not depend on the load of the replay host. The servers read 0.622 s per tick, the median full-batch step of the HTTP runs, for lease, transfer-lock and in-flight ages.
 
-A cell's `result.json` reports hit tokens by tier (`local_tokens`, `ram_tokens`, `rdma_tokens`), the serial content ceiling of the list and a feasible bounded-memory serial schedule for it (`ceiling_tokens`, `reachable_tokens`, see `cluster/serial_bound.py`), `ticks`, the share of ticks with scheduled tokens and, from arm `B` on, `member_outcomes` of the cross-node checkpoint member query.
+A cell's `result.json` reports hit tokens by tier (`local_tokens`, `ram_tokens`, `rdma_tokens`), the serial content ceiling of the list and a feasible bounded-memory serial schedule for it (`ceiling_tokens`, `reachable_tokens`, see `cluster/serial_bound.py`), `ticks`, the share of ticks with scheduled tokens and, from arm `TBM` on, `member_outcomes` of the cross-node checkpoint member query.
 
 The runtime root holds one directory per arm, each with its product `revision`, `python/pegaflow` connector and `bin/hybrid-prefix-eviction` (server, MetaServer and matching `engine.desc`). Build them by applying `cluster/runtime.patch` once to a clean checkout of each arm. The patch adds the no-copy cache runtime, the trace clock, the owner index and the local runner protocol with the control operations of the driver, including the query-fetch probe of the per-tick wait. It also makes RDMA session threads sleep 50 µs between completion polls instead of spinning, because dozens of cells share the host: with spinning sessions, 28 concurrent 8P cells timed out RDMA transfers.
 
