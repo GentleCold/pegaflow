@@ -39,7 +39,7 @@ python replay_view.py "$OUT/agentx/full" "$VIEWS/agentx/tp8" --concurrency 32 --
 
 ## Simulate
 
-Run on the prepared 4090 host. `REPLAY_BASE` holds the interpreter and model profiles, `REPLAY_DATA` selects the views directory and `REPLAY_RUNTIME` the per-arm runtimes. `SIM_PYTHONHOME`, `SIM_CUDA_LIB`, `SIM_HOST` and `SIM_NICS` override the embedded Python, the CUDA library directory, the address the servers advertise and their RDMA device on a host that differs from the default one. Finished cells are skipped when an output directory is reused. `figures.py` averages each cell over the run roots it is given; a 3,000-request `tp8` cell moves by about ±1.5 points between runs, so `tp8` figures use three.
+Run on the prepared 4090 host. `REPLAY_BASE` holds the interpreter and model profiles, `REPLAY_DATA` selects the views directory and `REPLAY_RUNTIME` the per-arm runtimes. `SIM_PYTHONHOME`, `SIM_CUDA_LIB`, `SIM_HOST` and `SIM_NICS` override the embedded Python, the CUDA library directory, the address the servers advertise and their RDMA device on a host that differs from the default one. `SIM_ALPHA` sets the `eviction_alpha` of arm `C` (default 0.15; 0 keeps every intermediate checkpoint retained). Finished cells are skipped when an output directory is reused. `figures.py` averages each cell over the run roots it is given; a 3,000-request `tp8` cell moves by about ±1.5 points between runs, so `tp8` figures use three.
 
 ```bash
 python3 cluster/matrix.py "$RUNS/main"                       # every deployment, model, trace, arm

@@ -915,7 +915,13 @@ def run(resources):
             node.shard = j
             nodes.append(node)
         rpcs = [Rpc(node, a.policy == "stride") for node in nodes]
-        conn = ProScheduler(nodes, rpcs, a.instance, share_cache=fleet.share_cache)
+        conn = ProScheduler(
+            nodes,
+            rpcs,
+            a.instance,
+            share_cache=fleet.share_cache,
+            alpha=a.alpha if a.policy == "stride" else None,
+        )
         server = ShardGroup(nodes) if len(nodes) > 1 else nodes[0]
         replicas.append(Replica(i, a, profile, native_config, conn, server, nodes))
 

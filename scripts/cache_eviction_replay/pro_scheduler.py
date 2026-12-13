@@ -6,9 +6,11 @@ from pegaflow.connector_v2 import scheduler, semantics
 
 
 class ProScheduler(scheduler.Scheduler):
-    def __init__(self, nodes, rpcs, instance, *, share_cache):
+    def __init__(self, nodes, rpcs, instance, *, share_cache, alpha=None):
         servers = [(n.layout, rpc) for n, rpc in zip(nodes, rpcs, strict=True)]
-        super().__init__(*servers[0], instance, servers[1:])
+        # Only the stride arm's scheduler takes an eviction alpha.
+        options = {} if alpha is None else {"eviction_alpha": alpha}
+        super().__init__(*servers[0], instance, servers[1:], **options)
         self.nodes, self.rpcs = nodes, rpcs
         self.share_cache = share_cache
         self.match_step = semantics.step_of(self._layout.groups)

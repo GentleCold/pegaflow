@@ -70,7 +70,7 @@ run() {
         logical_bytes=$((cap * 1073741824))
         pool_gib=$cap
     fi
-    if [[ $policy == stride ]]; then flags=(--policy stride); fi
+    if [[ $policy == stride ]]; then flags=(--policy stride ${SIM_ALPHA:+--alpha "$SIM_ALPHA"}); fi
     flags+=(--pool-shards "$(((logical_bytes + (4096 << 30) - 1) / (4096 << 30)))" --pool-devices 0 1 2 3 4 5 6 7)
     if [[ ${REPLAY_BLOCKWISE_ALLOC:-0} == 1 ]]; then flags+=(--blockwise-alloc); fi
     if [[ ! -r ${binary%/*}/engine.desc || ! -x $binary || ! -x ${binary%/*}/pegaflow-metaserver ]]; then
