@@ -163,7 +163,26 @@
      }
  
      /// Fetch `hashes` from `remote_addr`.
-@@ -785,7 +823,12 @@
+@@ -707,10 +745,14 @@
+ 
+         // Submit RDMA READ; all_descs is dropped at the end of this block.
+         let submit_start = Instant::now();
+-        let receivers = rdma
+-            .engine()
+-            .batch_transfer_async(TransferOp::Read, remote_addr, &all_descs)
+-            .map_err(|e| format!("RDMA batch_transfer_async failed: {e}"))?;
++        // Replay pages carry no payload: the staged regions are sealed without the READ.
++        let receivers = if std::env::var_os("PEGAFLOW_REPLAY_CONTROL").is_some() {
++            Vec::new()
++        } else {
++            rdma.engine()
++                .batch_transfer_async(TransferOp::Read, remote_addr, &all_descs)
++                .map_err(|e| format!("RDMA batch_transfer_async failed: {e}"))?
++        };
+         let submit_transfer = submit_start.elapsed();
+ 
+         let timing = TransferTiming {
+@@ -785,7 +827,12 @@
              continue;
          }
          let numa = NumaNode(slot.numa_node);
@@ -1228,20 +1247,6 @@
                      &ops[next_idx..next_idx + chain_len],
                      next_wr_id,
                      op,
-@@ -347,11 +349,11 @@
-                         transferred = transferred.saturating_add(bytes);
-                     }
-                     if !did_work {
--                        std::hint::spin_loop();
-+                        std::thread::sleep(std::time::Duration::from_micros(50));
-                     }
-                 }
-                 Err(PollCompletionQueueError::CompletionQueueEmpty) => {
--                    std::hint::spin_loop();
-+                    std::thread::sleep(std::time::Duration::from_micros(50));
-                 }
-                 Err(error) => {
-                     return Err(TransferError::Backend(format!(
 --- a/pegaflow-transfer/src/rc_backend/mod.rs
 +++ b/pegaflow-transfer/src/rc_backend/mod.rs
 @@ -448,12 +448,13 @@
